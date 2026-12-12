@@ -290,7 +290,8 @@ function Install-ClaudeIoMeter {
         # a new port: point every profile connected earlier at it
         $oldPort = Get-Prop $state 'port'
         if ($oldPort -and [int]$oldPort -ne $Port) {
-            & $PyExe $connectPy --data-dir $DataDir move --from "http://127.0.0.1:$oldPort" --to $clientUrl
+            $out = (& $PyExe $connectPy --data-dir $DataDir move --from "http://127.0.0.1:$oldPort" --to $clientUrl 2>&1 | Out-String).Trim()
+            if ($out) { Info $out }
         }
     } else {
         $clientToken = $Token
@@ -311,8 +312,10 @@ function Install-ClaudeIoMeter {
         }
         if ($NoTelemetryConfig) { $wireArgs += '--no-telemetry' }
         if ($NoLauncher) { $wireArgs += '--no-launcher' }
-        & $PyExe @wireArgs
-        if ($LASTEXITCODE -ne 0) { throw "Couldn't connect the Claude Code profile (see the message above)." }
+        $out = (& $PyExe @wireArgs 2>&1 | Out-String).Trim()
+        $code = $LASTEXITCODE
+        if ($out) { $out -split "`n" | ForEach-Object { Info $_.TrimEnd() } }
+        if ($code -ne 0) { throw "Couldn't connect the Claude Code profile: $out" }
     }
 
     # ------------------------------------------------------------------ 6. shortcut + Apps entry
