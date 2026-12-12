@@ -1,33 +1,50 @@
 name: Release
 
-# Publish a release by pushing a tag that matches app/VERSION, after adding a
-# "## vX.Y.Z" section to CHANGELOG.md:
-#   git tag v0.4.1 && git push origin v0.4.1
-# Installed servers pick it up on their next check (hourly or weekly).
+# Two ways to publish (after setting app/VERSION and adding a "## vX.Y.Z"
+# section to CHANGELOG.md on main):
+#   * GitHub: Actions -> Release -> Run workflow (on main)
+#   * terminal: git tag v0.4.1 && git push origin v0.4.1
+# Either way the checks and tests run first; nothing is published if they fail.
+# Installed servers pick up the release on their next check (hourly or weekly).
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   version:
-    name: Tag matches app/VERSION and CHANGELOG.md
+    name: Version, tag and changelog agree
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - id: v
+        run: |
           v="$(tr -d '[:space:]' < app/VERSION)"
-          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match app/VERSION ($v). Bump app/VERSION or fix the tag."
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="v$v"
+            if [ "$GITHUB_REF_NAME" != "main" ]; then
+              echo "::error::Run the release from the main branch."; exit 1
+            fi
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+              echo "::error::$tag already exists. Set a new version in app/VERSION first."; exit 1
+            fi
+          else
+            tag="$GITHUB_REF_NAME"
+            if [ "v$v" != "$tag" ]; then
+              echo "::error::Tag $tag doesn't match app/VERSION ($v). Bump app/VERSION or fix the tag."; exit 1
+            fi
           fi
-          if ! grep -q "^## $GITHUB_REF_NAME\b" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no '## $GITHUB_REF_NAME' section; add the release notes there."
-            exit 1
+          if ! grep -q "^## $tag\b" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $tag' section; add the release notes there."; exit 1
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag"
 
   ci:
     needs: version
@@ -35,13 +52,15 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: ci
+    needs: [version, ci]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - name: Release notes from CHANGELOG.md
         run: |
-          awk -v tag="$GITHUB_REF_NAME" '
+          awk -v tag="$TAG" '
             /^## / { if (on) exit; on = ($2 == tag); next }
             on' CHANGELOG.md > notes.md
           echo "----- notes -----"; cat notes.md
@@ -50,6 +69,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
-            --notes-file notes.md --verify-tag \
-            install/install.ps1
+          # creates the tag at this commit when it doesn't exist yet (Run workflow)
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md \
+            --target "$GITHUB_SHA" install/install.ps1

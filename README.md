@@ -414,13 +414,10 @@ Releases are what installs update to, so publishing one is deliberate:
 1. Set the new version in `app/VERSION` (for example `0.4.1`).
 2. Add a `## v0.4.1 — <date>` section at the top of [CHANGELOG.md](CHANGELOG.md).
    That section becomes the release notes.
-3. Commit, tag and push:
-
-   ```bash
-   git commit -am "v0.4.1: what changed"
-   git tag v0.4.1
-   git push origin main v0.4.1
-   ```
+3. Commit and push to `main`, then publish in either of these ways:
+   - **On GitHub** (works from a phone browser): **Actions → Release → Run workflow**,
+     on `main`.
+   - **From a terminal:** `git tag v0.4.1 && git push origin v0.4.1`
 
 The [Release workflow](.github/workflows/release.yml) then:
 
@@ -430,9 +427,9 @@ The [Release workflow](.github/workflows/release.yml) then:
 3. publishes the GitHub release, with your changelog section as the notes and
    `install.ps1` attached (that's what the one-line install downloads)
 
-If any step fails, nothing is published, so no install sees it. Use the commands above
-rather than GitHub's *Draft a new release* button, because the workflow creates the
-release itself.
+If any step fails, nothing is published, so no install sees it. Use one of these two
+ways rather than GitHub's *Draft a new release* button, because the workflow creates
+the release itself.
 
 ## License
 
