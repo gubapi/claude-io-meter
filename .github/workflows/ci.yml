@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m unittest discover -s tests -v
+      - run: python tools/ci_tests.py
 
   windows-installer:
     name: Windows install / upgrade / uninstall
@@ -34,8 +34,9 @@ jobs:
         shell: powershell
         run: |
           $profileDir = Join-Path $env:RUNNER_TEMP 'claude-ci'
+          trap { Write-Host "::error title=install::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
           & .\install\install.ps1 -SourceDir $PWD -Account ci -ClaudeConfigDir $profileDir -AutoUpdate off
-          if ($global:IoMeterInstallFailed) { throw 'installer reported a failure' }
+          if ($global:IoMeterInstallFailed) { throw "installer: $global:IoMeterInstallError" }
 
           $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
           $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
@@ -61,9 +62,10 @@ jobs:
       - name: Upgrade in place (what the updater runs)
         shell: powershell
         run: |
+          trap { Write-Host "::error title=upgrade::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
           $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
           & .\install\install.ps1 -SourceDir $PWD -Update
-          if ($global:IoMeterInstallFailed) { throw 'update reported a failure' }
+          if ($global:IoMeterInstallFailed) { throw "update: $global:IoMeterInstallError" }
           Start-Sleep 2
           $after = Invoke-RestMethod http://127.0.0.1:8787/healthz
           if ($after.started -eq $before) { throw 'server was not restarted' }
@@ -73,6 +75,7 @@ jobs:
       - name: Uninstall (what Settings > Apps runs)
         shell: powershell
         run: |
+          trap { Write-Host "::error title=uninstall::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
           $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
           $cmd = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\claude-io-meter').QuietUninstallString
           $argline = ($cmd -replace '^powershell\.exe ', '') + ' -PurgeData'
@@ -90,4 +93,8 @@ jobs:
       - name: Logs
         if: always()
         shell: powershell
-        run: Get-ChildItem "$env:LOCALAPPDATA\Programs\claude-io-meter\data\*.log" -ErrorAction SilentlyContinue | ForEach-Object { "== $_"; Get-Content $_ }
+        run: |
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\claude-io-meter\data\*.log" -ErrorAction SilentlyContinue | ForEach-Object {
+            "== $_"; $text = Get-Content $_ -Raw; $text
+            if ($text) { Write-Host ("::notice title=$($_.Name)::" + ($text.Substring([Math]::Max(0, $text.Length - 3000)) -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')) }
+          }

@@ -368,6 +368,7 @@ try {
     Install-ClaudeIoMeter
 } catch {
     $global:IoMeterInstallFailed = $true
+    $global:IoMeterInstallError = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber): $("$($_.InvocationInfo.Line)".Trim()))"
     Write-Host ""
     Write-Host "  Install failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host ""
