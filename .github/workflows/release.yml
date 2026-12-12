@@ -1,6 +1,7 @@
 name: Release
 
-# Publish a release by pushing a tag that matches app/VERSION:
+# Publish a release by pushing a tag that matches app/VERSION, after adding a
+# "## vX.Y.Z" section to CHANGELOG.md:
 #   git tag v0.4.1 && git push origin v0.4.1
 # Installed servers pick it up on their next check (hourly or weekly).
 
@@ -13,7 +14,7 @@ permissions:
 
 jobs:
   version:
-    name: Tag matches app/VERSION
+    name: Tag matches app/VERSION and CHANGELOG.md
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +22,10 @@ jobs:
           v="$(tr -d '[:space:]' < app/VERSION)"
           if [ "v$v" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME doesn't match app/VERSION ($v). Bump app/VERSION or fix the tag."
+            exit 1
+          fi
+          if ! grep -q "^## $GITHUB_REF_NAME\b" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $GITHUB_REF_NAME' section; add the release notes there."
             exit 1
           fi
 
@@ -34,6 +39,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - env:
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v tag="$GITHUB_REF_NAME" '
+            /^## / { if (on) exit; on = ($2 == tag); next }
+            on' CHANGELOG.md > notes.md
+          echo "----- notes -----"; cat notes.md
+          test -s notes.md
+      - name: Publish
+        env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md --verify-tag \
+            install/install.ps1

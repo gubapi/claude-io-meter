@@ -5,7 +5,7 @@
 .DESCRIPTION
     One line, no admin rights:
 
-        irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1 | iex
+        irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1 | iex
 
     What it does, all under your user profile:
       * puts the app and a private copy of Python (embeddable 3.13, SHA-256 checked)

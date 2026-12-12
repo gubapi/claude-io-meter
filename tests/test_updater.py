@@ -215,6 +215,8 @@ class UpdaterTest(unittest.TestCase):
 
     def test_schedule_follows_the_mode(self):
         u = self.make()
+        self.assertEqual(u.mode, "weekly")         # the default for installs that can update
+        u.set_mode("off")
         u.tick()                                   # mode off: no network at all
         self.assertEqual(self.gh.requests, [])
         u.set_mode("weekly")
@@ -240,6 +242,7 @@ class UpdaterTest(unittest.TestCase):
         u = updater.Updater(app_dir=self.root / "app", data_dir=self.data, log=lambda m: None,
                             api=self.gh.base + "/api", repo=REPO)
         self.assertEqual(u.kind, "git")
+        self.assertEqual(u.mode, "off")
         self.assertFalse(u.status()["can_apply"])
         with self.assertRaises(updater.UpdateError):
             u.apply("v9.0.0")
@@ -260,7 +263,7 @@ class UpdaterTest(unittest.TestCase):
                 c.close()
                 return out
             status, body, ver = call("GET", "/api/admin/updates")
-            self.assertEqual((status, body["mode"], body["version"]), (200, "off", "0.4.0"))
+            self.assertEqual((status, body["mode"], body["version"]), (200, "weekly", "0.4.0"))
             self.assertTrue(ver)
             self.assertEqual(call("POST", "/api/admin/updates", {"mode": "release"})[1]["mode"], "release")
             self.assertEqual(call("POST", "/api/admin/updates", {"mode": "nope"})[0], 409)

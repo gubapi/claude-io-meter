@@ -278,7 +278,8 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
 
     # client config the status line reads
     client = data_dir / "clients" / f"{safe_key(account)}.json"
-    write_json(client, {"url": server, "token": token, **({"account": account} if account else {})})
+    write_json(client, {"url": server, **({"token": token} if token else {}),
+                        **({"account": account} if account else {})})
     record["client"] = str(client)
 
     # status line
@@ -322,6 +323,8 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
                 "OTEL_EXPORTER_OTLP_LOGS_HEADERS": f"Authorization=Bearer {token}",
                 "OTEL_LOGS_EXPORT_INTERVAL": "5000",
             }
+            if not token:
+                del want["OTEL_EXPORTER_OTLP_LOGS_HEADERS"]
             for k, v in want.items():
                 old = env.get(k)
                 if old is not None and old != v and prev_set.get(k) != old \
@@ -473,7 +476,7 @@ def main(argv=None):
 
     w = sub.add_parser("wire")
     w.add_argument("--server", required=True)
-    w.add_argument("--token", required=True)
+    w.add_argument("--token", default="", help="account or admin key (leave out for a server without keys)")
     w.add_argument("--account")
     w.add_argument("--config-dir")
     w.add_argument("--python")

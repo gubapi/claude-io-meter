@@ -76,7 +76,7 @@ DIST_FILES = {
     "install.ps1": [HERE.parent / "install" / "install.ps1", HERE.parent / "install.ps1"],
     "uninstall.ps1": [HERE.parent / "install" / "uninstall.ps1", HERE.parent / "uninstall.ps1"],
 }
-INSTALLER_URL = "https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1"
+INSTALLER_URL = "https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1"
 LIMIT_SAMPLE_EVERY = 60  # seconds between unchanged rate-limit samples
 DEFAULT_ACCOUNT = "default"
 ACCT = f"COALESCE(account,'{DEFAULT_ACCOUNT}')"

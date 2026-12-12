@@ -12,6 +12,8 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-a6e3a1?style=flat-square)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-f9e2af?style=flat-square)
 ![Windows · macOS · Linux](https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux-cba6f7?style=flat-square)
+[![Latest release](https://img.shields.io/github/v/release/gubapi/claude-io-meter?style=flat-square&color=fab387&label=release)](https://github.com/gubapi/claude-io-meter/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/gubapi/claude-io-meter/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/gubapi/claude-io-meter/actions/workflows/ci.yml)
 
 <img src="docs/dashboard.png" alt="Dashboard with two accounts: per-account rate limits, token tiles, hourly chart, sessions and models" width="900">
 
@@ -34,6 +36,7 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Publishing a release](#publishing-a-release)
+- [Changelog](CHANGELOG.md)
 
 ## What you get
 
@@ -63,12 +66,15 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 Open PowerShell (no admin rights needed) and run:
 
 ```powershell
-irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1 | iex
+irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1 | iex
 ```
 
-Then start a new Claude Code session. The meter shows up in the status line, and the
-dashboard is in the Start menu as **Claude IO Meter**. To add more accounts, use the
-dashboard's **Accounts** button ([see below](#multiple-accounts)).
+That downloads the installer from the
+[latest release](https://github.com/gubapi/claude-io-meter/releases/latest), and the
+installer installs that same release. Then start a new Claude Code session. The meter
+shows up in the status line, and the dashboard is in the Start menu as
+**Claude IO Meter**. To add more accounts, use the dashboard's **Accounts** button
+([see below](#multiple-accounts)).
 
 <details>
 <summary><b>What the installer does</b></summary>
@@ -88,8 +94,7 @@ Everything stays inside your user profile:
 If Claude Code already sends telemetry somewhere else (a company collector, say), the
 installer leaves that alone and wires only the status line.
 
-It installs the latest [release](https://github.com/gubapi/claude-io-meter/releases),
-and from then on [updates itself](#automatic-updates). Running the same line again also
+From then on it [updates itself](#automatic-updates). Running the same line again also
 upgrades, and your data and keys are kept.
 </details>
 
@@ -99,13 +104,13 @@ upgrades, and your data and keys are kept.
 `irm | iex` can't pass parameters, so every option also reads an environment variable:
 
 ```powershell
-$env:IOMETER_PORT = '8899'; irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1 | iex
+$env:IOMETER_PORT = '8899'; irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1 | iex
 ```
 
 Or invoke the script as a script block to use normal parameters:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1))) -Port 8899
+& ([scriptblock]::Create((irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1))) -Port 8899
 ```
 
 | Parameter | Env variable | Default | |
@@ -128,9 +133,8 @@ Go to **Settings → Apps → Installed apps → Claude I/O Meter → Uninstall*
 
 The uninstaller stops the server, removes the autostart entry, the shortcut and any
 `claude-<account>` commands, and takes its settings back out of every Claude Code
-profile it set up. Your previous
-status line and any env values it replaced are restored. It asks whether to keep your
-usage history for a future reinstall.
+profile it set up. Your previous status line and any env values it replaced are restored.
+It asks whether to keep your usage history for a future reinstall.
 
 Scripted removal:
 
@@ -211,6 +215,8 @@ are installed. Pushes to `main` are not, and an install never moves to an older 
 Choose how often in the dashboard under **Updates**. An orange dot appears there when a
 new version is out.
 
+<img src="docs/updates.png" alt="Updates panel: installed version, a newer release with an Update now button, and the automatic update setting" width="520">
+
 | Setting | What happens |
 |---|---|
 | **Weekly** *(default)* | checks once a week and installs a newer release |
@@ -240,11 +246,18 @@ when the versions differ.
 
 ## macOS, Linux and Docker
 
+Download a release and run the server:
+
 ```bash
-git clone https://github.com/gubapi/claude-io-meter && cd claude-io-meter
+mkdir claude-io-meter && cd claude-io-meter
+curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.4.0.tar.gz | tar xz --strip-components=1
 python3 app/server.py                # http://127.0.0.1:8787
 python3 tools/fake_feed.py --multi   # optional: demo data
 ```
+
+Use the newest tag from [Releases](https://github.com/gubapi/claude-io-meter/releases).
+A folder unpacked from a release updates itself. A `git clone` works too, but you
+update it with `git pull`.
 
 Then connect your Claude Code profile:
 
@@ -315,6 +328,7 @@ cover them.
 | `IOMETER_DB` / `--db` | `app/iometer.db` | SQLite file |
 | `IOMETER_TOKEN` | none | admin token. With no token at all, the server is open, which is fine on 127.0.0.1 |
 | `IOMETER_ACCOUNTS` / `--accounts` | `app/accounts.json` | per-account tokens and aliases ([example](examples/accounts.example.json)) |
+| `IOMETER_DATA_DIR` / `--data-dir` | `data/` next to `app/` | update settings and state, connected profiles, `claude-<account>` launchers |
 | `IOMETER_RETENTION_DAYS` | `90` | older rows are pruned hourly |
 | `IOMETER_LOG` / `--log` | none | append output to a file, rotated at 5 MB |
 | `-v` | off | log every request |
@@ -379,7 +393,7 @@ shows what the same usage would cost on the API. Subscriptions aren't billed per
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v    # end-to-end tests against a real server
+python3 tools/ci_tests.py                   # all tests (end-to-end against a real server)
 python3 app/server.py -v &                  # run locally
 python3 tools/fake_feed.py --multi          # two simulated accounts
 ```
@@ -387,7 +401,7 @@ python3 tools/fake_feed.py --multi          # two simulated accounts
 ```
 app/        server.py · statusline.py · connect.py · updater.py · dashboard.html · VERSION
 install/    install.ps1 · uninstall.ps1   (Windows, per-user)
-tools/      fake_feed.py                  (simulated Claude Code data)
+tools/      fake_feed.py (simulated Claude Code data) · ci_tests.py
 tests/      test_server.py · test_admin.py · test_connect.py · test_updater.py
 .github/    CI on every push · release workflow on v* tags
 examples/   settings.example.json · accounts.example.json
@@ -397,21 +411,28 @@ examples/   settings.example.json · accounts.example.json
 
 Releases are what installs update to, so publishing one is deliberate:
 
-```bash
-echo 0.4.1 > app/VERSION
-git commit -am "v0.4.1: what changed"
-git tag v0.4.1
-git push origin main v0.4.1
-```
+1. Set the new version in `app/VERSION` (for example `0.4.1`).
+2. Add a `## v0.4.1 — <date>` section at the top of [CHANGELOG.md](CHANGELOG.md).
+   That section becomes the release notes.
+3. Commit, tag and push:
 
-The [Release workflow](.github/workflows/release.yml) then does three things:
+   ```bash
+   git commit -am "v0.4.1: what changed"
+   git tag v0.4.1
+   git push origin main v0.4.1
+   ```
 
-1. checks that the tag matches `app/VERSION`
+The [Release workflow](.github/workflows/release.yml) then:
+
+1. checks that the tag matches `app/VERSION` and that the changelog has an entry for it
 2. runs the tests on Linux, Windows and macOS, plus a real install → upgrade →
    uninstall on Windows
-3. publishes the GitHub release with generated notes
+3. publishes the GitHub release, with your changelog section as the notes and
+   `install.ps1` attached (that's what the one-line install downloads)
 
-If any step fails, nothing is published, so no install sees it.
+If any step fails, nothing is published, so no install sees it. Use the commands above
+rather than GitHub's *Draft a new release* button, because the workflow creates the
+release itself.
 
 ## License
 

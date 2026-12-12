@@ -8,7 +8,8 @@ its own app/VERSION, never to an older one.
 
 Modes (set in the dashboard, stored in data/config.json):
     off       never check on its own ("Check now" still works)
-    weekly    check once a week and install a newer release
+    weekly    check once a week and install a newer release (the default wherever
+              the app can update itself)
     release   check every hour, so a new release arrives within about an hour
 
 GitHub can't reach into your computer, so "when released" means "poll often".
@@ -165,7 +166,9 @@ class Updater:
         m = ((_read_json(self.cfg_path, {}) or {}).get("updates") or {}).get("mode")
         if m == "push":  # earlier name for the hourly mode
             m = "release"
-        return m if m in MODES else "off"
+        if m in MODES:
+            return m
+        return "weekly" if self.can_apply else "off"  # installs that can update do, weekly
 
     def set_mode(self, mode: str) -> None:
         if mode not in MODES:
