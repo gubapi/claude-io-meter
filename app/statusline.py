@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+Claude Code statusLine command for claude-io-meter.
+
+Claude Code runs this script and pipes its session JSON to stdin. The script
+prints a compact meter line, then forwards a trimmed copy of the JSON to your
+claude-io-meter server. Only these fields are sent: session id/name, model,
+project folder name, context-window numbers, the cost estimate, the 5h/7d
+rate-limit windows and the account label. No paths, prompts or code.
+
+If the server is down, the status line still renders; the forward just times
+out quietly after IOMETER_TIMEOUT seconds (default 0.4).
+
+Settings come from, in order of precedence:
+    command-line flags   --account NAME  --url URL  --config FILE
+    environment          IOMETER_ACCOUNT IOMETER_URL IOMETER_TOKEN IOMETER_CONFIG
+    a JSON config file   {"url": ..., "token": ..., "account": ...}
+                         default: ../data/client.json next to this script
+
+Other environment variables:
+    IOMETER_TIMEOUT  forward timeout in seconds (default 0.4)
+    IOMETER_DISABLE  set to 1 to render only, without forwarding
+    NO_COLOR         set to disable ANSI colours
+"""
+import json
+import os
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+TIMEOUT = float(os.environ.get("IOMETER_TIMEOUT", "0.4"))
+COLOR = not os.environ.get("NO_COLOR")
+
+# Catppuccin Mocha truecolour; most modern terminals support it
+C = {
+    "dim": "\033[38;2;108;112;134m",
+    "text": "\033[38;2;205;214;244m",
+    "green": "\033[38;2;166;227;161m",
+    "yellow": "\033[38;2;249;226;175m",
+    "red": "\033[38;2;243;139;168m",
+    "blue": "\033[38;2;137;180;250m",
+    "peach": "\033[38;2;250;179;135m",
+    "mauve": "\033[38;2;203;166;247m",
+    "reset": "\033[0m",
+}
+
+
+def paint(s, color):
+    return f"{C[color]}{s}{C['reset']}" if COLOR else s
+
+
+def g(d, *path):
+    for p in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(p)
+    return d
+
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def tok(n):
+    n = num(n) or 0
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return f"{int(n)}"
+
+
+def pct(p):
+    color = "green" if p < 50 else "yellow" if p < 80 else "red"
+    return paint(f"{p:.0f}%", color)
+
+
+def until(epoch):
+    secs = int((num(epoch) or 0) - time.time())
+    if secs <= 0:
+        return ""
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    return f"{d}d{h}h" if d else f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+def parse_args(argv):
+    opts, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--account", "--url", "--config") and i + 1 < len(argv):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith(("--account=", "--url=", "--config=")):
+            k, v = a[2:].split("=", 1)
+            opts[k] = v
+        i += 1
+    return opts
+
+
+def load_settings(argv):
+    cli = parse_args(argv)
+    path = cli.get("config") or os.environ.get("IOMETER_CONFIG")
+    if not path:
+        default = Path(__file__).resolve().parent.parent / "data" / "client.json"
+        path = str(default) if default.exists() else None
+    cfg = {}
+    if path:
+        try:
+            cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+
+    def pick(key, env):
+        return cli.get(key) or os.environ.get(env) or cfg.get(key) or None
+
+    return {
+        "url": (pick("url", "IOMETER_URL") or "http://127.0.0.1:8787").rstrip("/"),
+        "token": pick("token", "IOMETER_TOKEN") or "",
+        "account": pick("account", "IOMETER_ACCOUNT"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# output
+# ---------------------------------------------------------------------------
+def render(p, account=None):
+    sep = paint(" │ ", "dim")
+    head = paint(g(p, "model", "display_name") or g(p, "model", "id") or "claude", "text")
+    if account:
+        head = paint(f"[{account}] ", "mauve") + head
+    parts = [head]
+
+    ctx = num(g(p, "context_window", "used_percentage"))
+    if ctx is not None:
+        parts.append(paint("ctx ", "dim") + pct(ctx))
+
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        used = num(g(p, "rate_limits", key, "used_percentage"))
+        if used is not None:
+            left = until(g(p, "rate_limits", key, "resets_at"))
+            parts.append(paint(f"{label} ", "dim") + pct(used)
+                         + (paint(f" ↻{left}", "dim") if left else ""))
+
+    cu = g(p, "context_window", "current_usage") or {}
+    fresh_in = num(cu.get("input_tokens")) or 0
+    cached_in = (num(cu.get("cache_read_input_tokens")) or 0) + \
+                (num(cu.get("cache_creation_input_tokens")) or 0)
+    out = num(cu.get("output_tokens")) or 0
+    if fresh_in or cached_in or out:
+        parts.append(paint("last ", "dim")
+                     + paint(f"↑{tok(fresh_in)}", "blue")
+                     + paint(f"+{tok(cached_in)}c", "dim")
+                     + " " + paint(f"↓{tok(out)}", "peach"))
+    return sep.join(parts)
+
+
+def trim(p, account=None):
+    project = g(p, "workspace", "project_dir") or p.get("cwd") or ""
+    rl = p.get("rate_limits") or {}
+    cw = p.get("context_window") or {}
+    return {
+        "ts": time.time(),
+        "account": account,
+        "session_id": p.get("session_id"),
+        "session_name": p.get("session_name"),
+        "version": p.get("version"),
+        "model": {"id": g(p, "model", "id"), "display_name": g(p, "model", "display_name")},
+        "project": os.path.basename(str(project).rstrip("/\\")) or None,
+        "context_window": {k: cw.get(k) for k in (
+            "used_percentage", "context_window_size",
+            "total_input_tokens", "total_output_tokens")},
+        "cost": {"total_cost_usd": g(p, "cost", "total_cost_usd")},
+        "rate_limits": {k: rl[k] for k in ("five_hour", "seven_day") if k in rl},
+    }
+
+
+def forward(p, settings):
+    headers = {"Content-Type": "application/json"}
+    if settings["token"]:
+        headers["Authorization"] = f"Bearer {settings['token']}"
+    req = urllib.request.Request(f"{settings['url']}/ingest/statusline", method="POST",
+                                 data=json.dumps(trim(p, settings["account"])).encode(),
+                                 headers=headers)
+    # bypass any HTTP(S)_PROXY so a local server isn't routed through it
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        opener.open(req, timeout=TIMEOUT).close()
+    except Exception:
+        pass  # never break the status line over telemetry
+
+
+def main():
+    try:  # Windows pipes default to the ANSI code page; Claude Code reads UTF-8
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    settings = load_settings(sys.argv[1:])
+    try:
+        p = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        print("io-meter: unreadable status line input")
+        return
+    print(render(p, settings["account"]), flush=True)
+    if os.environ.get("IOMETER_DISABLE") != "1":
+        forward(p, settings)
+
+
+if __name__ == "__main__":
+    main()

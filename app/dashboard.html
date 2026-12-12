@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude I/O meter</title>
+<style>
+  :root {
+    --crust:#11111b; --mantle:#181825; --base:#1e1e2e; --s0:#313244; --s1:#45475a;
+    --o0:#6c7086; --sub:#a6adc8; --text:#cdd6f4;
+    --blue:#89b4fa; --peach:#fab387; --teal:#94e2d5; --mauve:#cba6f7;
+    --green:#a6e3a1; --yellow:#f9e2af; --red:#f38ba8; --lav:#b4befe;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--base); color:var(--text);
+         font:14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { max-width:1180px; margin:0 auto; padding:20px 18px 48px; }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:18px; }
+  h1 { font-size:18px; font-weight:650; margin:0; letter-spacing:.2px; }
+  h1 span { color:var(--o0); font-weight:500; }
+  .spacer { flex:1; }
+  .seg { display:inline-flex; background:var(--mantle); border:1px solid var(--s0); border-radius:8px; padding:2px; }
+  .seg button { background:none; border:0; color:var(--sub); padding:5px 11px; border-radius:6px; cursor:pointer; font:inherit; }
+  .seg button.on { background:var(--s0); color:var(--text); }
+  .muted { color:var(--o0); font-size:12px; }
+  .grid { display:grid; gap:12px; }
+  .grid > * { min-width:0; }
+  .tiles { grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); margin-bottom:12px; }
+  .card { background:var(--mantle); border:1px solid var(--s0); border-radius:10px; padding:14px 16px; }
+  .tile .k { color:var(--sub); font-size:12px; display:flex; align-items:center; gap:6px; }
+  .tile .v { font-size:24px; font-weight:650; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .dot { width:8px; height:8px; border-radius:2px; display:inline-block; }
+  .limits { grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); margin-bottom:12px; }
+  .meter .row { display:flex; justify-content:space-between; align-items:baseline; }
+  .meter .pct { font-size:22px; font-weight:650; font-variant-numeric:tabular-nums; }
+  .bar { height:8px; background:var(--s0); border-radius:99px; overflow:hidden; margin-top:10px; }
+  .bar > i { display:block; height:100%; border-radius:99px; transition:width .4s; }
+  h2 { font-size:13px; font-weight:600; color:var(--sub); margin:0 0 10px; text-transform:uppercase; letter-spacing:.6px; }
+  .chart-head { display:flex; flex-wrap:wrap; align-items:center; gap:14px; margin-bottom:8px; }
+  .legend { display:flex; gap:14px; flex-wrap:wrap; font-size:12px; color:var(--sub); }
+  .legend span { display:inline-flex; align-items:center; gap:6px; }
+  label.chk { font-size:12px; color:var(--sub); display:inline-flex; gap:6px; align-items:center; cursor:pointer; }
+  svg text { fill:var(--o0); font-size:11px; }
+  .tip { position:fixed; pointer-events:none; background:var(--crust); border:1px solid var(--s1); border-radius:8px;
+         padding:8px 10px; font-size:12px; display:none; z-index:5; white-space:nowrap; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:7px 8px; border-bottom:1px solid var(--s0); white-space:nowrap; }
+  th { color:var(--sub); font-weight:500; font-size:12px; }
+  th:first-child, td:first-child { text-align:left; }
+  tbody tr.click { cursor:pointer; }
+  tbody tr.click:hover, tbody tr.sel { background:var(--base); }
+  .scroll { overflow-x:auto; }
+  .name { max-width:280px; overflow:hidden; text-overflow:ellipsis; }
+  .name small { display:block; color:var(--o0); }
+  .two { grid-template-columns: 1fr; margin-top:12px; }
+  @media (min-width: 900px) { .two { grid-template-columns: 2fr 1fr; } }
+  .empty { color:var(--o0); padding:18px 0; text-align:center; }
+  select { background:var(--mantle); color:var(--text); border:1px solid var(--s0); border-radius:8px;
+           padding:6px 10px; font:inherit; }
+  .acct-limits { grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); margin-bottom:12px; }
+  .acct-card .top { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px; }
+  .acct-card .top b { font-weight:600; cursor:pointer; }
+  .acct-card .top b:hover { color:var(--lav); }
+  .mini { display:grid; grid-template-columns:28px 1fr 52px; gap:8px; align-items:center; font-size:12px;
+          color:var(--sub); margin-top:6px; font-variant-numeric:tabular-nums; }
+  .mini .bar { margin:0; height:6px; }
+  .mini span:last-child { text-align:right; }
+  .stack > .card + .card { margin-top:12px; }
+  .err { background:#3b1f2b; border-color:var(--red); color:var(--red); margin-bottom:12px; display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Claude I/O meter <span>· Claude Code</span></h1>
+    <div class="spacer"></div>
+    <select id="acct" style="display:none" aria-label="Account"></select>
+    <div class="seg" id="range">
+      <button data-h="24" class="on">24h</button><button data-h="168">7d</button><button data-h="720">30d</button>
+    </div>
+    <span class="muted" id="updated">loading…</span>
+  </header>
+
+  <div class="card err" id="err"></div>
+
+  <div class="grid limits" id="limits1">
+    <div class="card meter" id="m5"></div>
+    <div class="card meter" id="m7"></div>
+  </div>
+  <div class="grid acct-limits" id="limitsN" style="display:none"></div>
+
+  <div class="grid tiles" id="tiles"></div>
+
+  <div class="card">
+    <div class="chart-head">
+      <h2 style="margin:0">Tokens over time</h2>
+      <div class="legend" id="legend"></div>
+      <div class="spacer"></div>
+      <label class="chk"><input type="checkbox" id="withCache"> include cache</label>
+    </div>
+    <div id="chart"></div>
+  </div>
+
+  <div class="grid two">
+    <div class="card">
+      <h2>Sessions</h2>
+      <div class="scroll"><table id="sessions"></table></div>
+    </div>
+    <div class="stack">
+      <div class="card" id="acctCard" style="display:none">
+        <h2>By account</h2>
+        <div class="scroll"><table id="accounts"></table></div>
+      </div>
+      <div class="card">
+        <h2>By model</h2>
+        <div class="scroll"><table id="models"></table></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="detail" style="margin-top:12px; display:none">
+    <h2 id="detailTitle">Requests</h2>
+    <div class="scroll"><table id="requests"></table></div>
+  </div>
+
+  <p class="muted" style="margin-top:18px">
+    Sources: Claude Code's own OpenTelemetry events (per-request tokens) and status line feed (context and rate limits).
+    Cost is an API list-price estimate from Claude Code; a Pro plan isn't billed per token.
+  </p>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+(() => {
+  const SERIES = [
+    { key: "input_tokens",          label: "Input",       color: "var(--blue)",  cache: false },
+    { key: "output_tokens",         label: "Output",      color: "var(--peach)", cache: false },
+    { key: "cache_creation_tokens", label: "Cache write", color: "var(--mauve)", cache: true  },
+    { key: "cache_read_tokens",     label: "Cache read",  color: "var(--teal)",  cache: true  },
+  ];
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const token = hashParams.get("token") || "";
+  const headers = token ? { Authorization: "Bearer " + token } : {};
+  const $ = (id) => document.getElementById(id);
+  let hours = 24, data = null, selected = null;
+  let account = hashParams.get("account") || "";   // "" = all accounts
+
+  function setAccount(a) {
+    account = a || "";
+    const hp = new URLSearchParams(location.hash.slice(1));
+    if (account) hp.set("account", account); else hp.delete("account");
+    history.replaceState(null, "", "#" + hp.toString());
+    selected = null; $("detail").style.display = "none";
+    load();
+  }
+  const multi = () => data && !data.scoped && data.accounts.length > 1;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  const fmt = (n) => {
+    n = Number(n) || 0;
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
+    return String(Math.round(n));
+  };
+  const usd = (n) => "$" + (Number(n) || 0).toFixed((Number(n) || 0) < 10 ? 2 : 0);
+  const ago = (t) => {
+    const s = Math.max(0, Date.now() / 1000 - t);
+    if (s < 60) return "just now";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return Math.floor(s / 86400) + "d ago";
+  };
+  const until = (t) => {
+    let s = Math.floor(t - Date.now() / 1000);
+    if (!t || s <= 0) return "";
+    const d = Math.floor(s / 86400); s -= d * 86400;
+    const h = Math.floor(s / 3600); s -= h * 3600;
+    const m = Math.floor(s / 60);
+    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+  };
+  const pctColor = (p) => p < 50 ? "var(--green)" : p < 80 ? "var(--yellow)" : "var(--red)";
+
+  async function api(path) {
+    const r = await fetch(path, { headers, cache: "no-store" });
+    if (r.status === 401) throw new Error("Unauthorized: open this page as /#token=YOUR_TOKEN");
+    if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
+    return r.json();
+  }
+
+  async function load() {
+    try {
+      const tz = -new Date().getTimezoneOffset();
+      const q = new URLSearchParams({ hours, tz });
+      if (account) q.set("account", account);
+      data = await api(`/api/summary?${q}`);
+      $("err").style.display = "none";
+      render();
+      if (selected) loadDetail(selected, false);
+    } catch (e) {
+      $("err").textContent = e.message;
+      $("err").style.display = "block";
+    }
+  }
+
+  function meter(el, label, pct, resets) {
+    if (pct == null) {
+      el.innerHTML = `<div class="row"><span class="muted">${label}</span></div>
+        <div class="pct" style="color:var(--o0)">—</div>
+        <div class="muted">No data yet. Comes from the status line on Pro/Max plans.</div>`;
+      return;
+    }
+    const left = until(resets);
+    el.innerHTML = `<div class="row"><span class="muted">${label}</span>
+        <span class="muted">${left ? "resets in " + left : ""}</span></div>
+      <div class="pct" style="color:${pctColor(pct)}">${pct.toFixed(1)}%</div>
+      <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>`;
+  }
+
+  function render() {
+    const t = data.totals, L = data.limits || {};
+    accountUI();
+    const perAccount = multi() && !account;
+    $("limits1").style.display = perAccount ? "none" : "";
+    $("limitsN").style.display = perAccount ? "" : "none";
+    if (perAccount) accountLimits();
+    else {
+      const who = account || (data.accounts[0] && data.accounts.length === 1 ? data.accounts[0].account : "");
+      const sfx = who && who !== "default" ? ` · ${esc(who)}` : "";
+      meter($("m5"), "5-hour limit" + sfx, L.five_hour_pct ?? null, L.five_hour_resets);
+      meter($("m7"), "7-day limit" + sfx, L.seven_day_pct ?? null, L.seven_day_resets);
+    }
+
+    const tiles = [
+      ...SERIES.map(s => [s.label, fmt(t[s.key]), s.color]),
+      ["Requests", fmt(t.requests), "var(--lav)"],
+      ["Est. API cost", usd(t.cost_usd), "var(--green)"],
+    ];
+    $("tiles").innerHTML = tiles.map(([k, v, c]) =>
+      `<div class="card tile"><div class="k"><i class="dot" style="background:${c}"></i>${k}</div><div class="v">${v}</div></div>`).join("");
+
+    chart();
+    sessions();
+    models();
+    $("updated").textContent = "updated " + new Date().toLocaleTimeString();
+  }
+
+  function accountUI() {
+    const sel = $("acct");
+    const show = !data.scoped && (data.accounts.length > 1 || account);
+    sel.style.display = show ? "" : "none";
+    if (show) {
+      const names = data.accounts.map(a => a.account);
+      if (account && !names.includes(account)) names.push(account);
+      sel.innerHTML = `<option value="">All accounts</option>` +
+        names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+      sel.value = account;
+    }
+    const card = $("acctCard");
+    card.style.display = multi() ? "" : "none";
+    if (!multi()) return;
+    $("accounts").innerHTML = `<thead><tr><th>Account</th><th>Reqs</th><th>In</th><th>Out</th><th>Cost</th></tr></thead><tbody>` +
+      data.accounts.map(a => `<tr class="click ${account === a.account ? "sel" : ""}" data-acct="${esc(a.account)}">
+        <td class="name" title="last seen ${a.last_seen ? ago(a.last_seen) : "never"}">${esc(a.account)}</td><td>${fmt(a.requests)}</td><td>${fmt(a.input_tokens)}</td>
+        <td>${fmt(a.output_tokens)}</td><td>${usd(a.cost_usd)}</td></tr>`).join("") +
+      `</tbody>`;
+    $("accounts").querySelectorAll("tr[data-acct]").forEach(tr =>
+      tr.addEventListener("click", () => setAccount(account === tr.dataset.acct ? "" : tr.dataset.acct)));
+  }
+
+  function miniBar(label, pct, resets) {
+    if (pct == null) return `<div class="mini"><span>${label}</span><div class="bar"></div><span>—</span></div>`;
+    const left = until(resets);
+    return `<div class="mini" title="${left ? "resets in " + left : ""}"><span>${label}</span>
+      <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>
+      <span style="color:${pctColor(pct)}">${pct.toFixed(0)}%</span></div>`;
+  }
+
+  function accountLimits() {
+    $("limitsN").innerHTML = data.accounts.map(a => {
+      const L = a.limits || {};
+      const none = L.five_hour_pct == null && L.seven_day_pct == null;
+      return `<div class="card acct-card"><div class="top"><b data-acct="${esc(a.account)}">${esc(a.account)}</b>
+          <span class="muted">${fmt(a.input_tokens)} in · ${fmt(a.output_tokens)} out</span></div>
+        ${miniBar("5h", L.five_hour_pct ?? null, L.five_hour_resets)}
+        ${miniBar("7d", L.seven_day_pct ?? null, L.seven_day_resets)}
+        ${none ? `<div class="muted" style="margin-top:6px">No limit data. Pro/Max plans report it; Team and API accounts don't.</div>` : ""}
+      </div>`;
+    }).join("");
+    $("limitsN").querySelectorAll("b[data-acct]").forEach(b =>
+      b.addEventListener("click", () => setAccount(b.dataset.acct)));
+  }
+
+  function chart() {
+    const withCache = $("withCache").checked;
+    const ser = SERIES.filter(s => withCache || !s.cache);
+    $("legend").innerHTML = ser.map(s => `<span><i class="dot" style="background:${s.color}"></i>${s.label}</span>`).join("");
+
+    const rows = data.series;
+    const box = $("chart");
+    const W = Math.max(320, box.clientWidth || 800), H = 240;
+    const m = { l: 48, r: 8, t: 10, b: 26 };
+    const iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const totals = rows.map(r => ser.reduce((a, s) => a + (r[s.key] || 0), 0));
+    const max = Math.max(1, ...totals);
+    const raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const nice = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map(x => x * mag).find(x => x >= raw) || 10 * mag;
+    const top = nice * 4;
+    const y = (v) => m.t + ih - (v / top) * ih;
+    const bw = iw / Math.max(1, rows.length);
+    const gap = Math.min(4, bw * 0.25);
+
+    let svg = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Tokens over time">`;
+    for (let i = 0; i <= 4; i++) {
+      const v = nice * i, yy = y(v);
+      svg += `<line x1="${m.l}" x2="${W - m.r}" y1="${yy}" y2="${yy}" stroke="var(--s0)" />`;
+      svg += `<text x="${m.l - 6}" y="${yy + 4}" text-anchor="end">${fmt(v)}</text>`;
+    }
+    const daily = data.step >= 86400;
+    const every = Math.ceil(rows.length / Math.max(2, Math.floor(iw / 64)));
+    rows.forEach((r, i) => {
+      const x = m.l + i * bw + gap / 2, w = Math.max(1, bw - gap);
+      let acc = 0;
+      ser.forEach(s => {
+        const v = r[s.key] || 0;
+        if (!v) return;
+        const y1 = y(acc + v), y0 = y(acc);
+        svg += `<rect x="${x}" y="${y1}" width="${w}" height="${Math.max(0.5, y0 - y1)}" fill="${s.color}" rx="1.5"/>`;
+        acc += v;
+      });
+      svg += `<rect x="${m.l + i * bw}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent" data-i="${i}"/>`;
+      if (i % every === 0) {
+        const d = new Date(r.bucket * 1000);
+        const lab = daily ? d.toLocaleDateString([], { month: "short", day: "numeric" })
+                          : d.toLocaleTimeString([], { hour: "numeric" });
+        svg += `<text x="${m.l + i * bw + bw / 2}" y="${H - 8}" text-anchor="middle">${lab}</text>`;
+      }
+    });
+    svg += `</svg>`;
+    box.innerHTML = svg;
+
+    const tip = $("tip");
+    box.querySelectorAll("rect[data-i]").forEach(el => {
+      el.addEventListener("mousemove", (ev) => {
+        const r = rows[+el.dataset.i];
+        const d = new Date(r.bucket * 1000);
+        const when = daily ? d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })
+                           : d.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+        tip.innerHTML = `<b>${when}</b><br>` + SERIES.map(s =>
+          `<i class="dot" style="background:${s.color}"></i> ${s.label}: ${fmt(r[s.key])}`).join("<br>") +
+          `<br>${fmt(r.requests)} requests · ${usd(r.cost_usd)}`;
+        tip.style.display = "block";
+        const x = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8);
+        tip.style.left = x + "px"; tip.style.top = (ev.clientY + 14) + "px";
+      });
+      el.addEventListener("mouseleave", () => tip.style.display = "none");
+    });
+  }
+
+  function sessions() {
+    const rows = data.sessions;
+    if (!rows.length) { $("sessions").innerHTML = `<tr><td class="empty">No sessions in this window yet.</td></tr>`; return; }
+    $("sessions").innerHTML = `<thead><tr><th>Session</th><th>Reqs</th><th>In</th><th>Out</th><th>Cache</th><th>Ctx</th><th>Last seen</th></tr></thead><tbody>` +
+      rows.map(s => {
+        const title = s.name || s.project || s.session_id.slice(0, 8);
+        const sub = [s.name ? s.project : null, s.model, multi() && !account ? s.account : null]
+          .filter(Boolean).join(" · ");
+        const ctx = s.ctx_used_pct == null ? "—" : `<span style="color:${pctColor(s.ctx_used_pct)}">${Math.round(s.ctx_used_pct)}%</span>`;
+        return `<tr class="click ${selected === s.session_id ? "sel" : ""}" data-sid="${esc(s.session_id)}">
+          <td class="name">${esc(title)}<small>${esc(sub)}</small></td>
+          <td>${fmt(s.requests)}</td><td>${fmt(s.input_tokens)}</td><td>${fmt(s.output_tokens)}</td>
+          <td>${fmt(s.cache_read_tokens + s.cache_creation_tokens)}</td><td>${ctx}</td>
+          <td>${ago(s.last_seen)}</td></tr>`;
+      }).join("") + `</tbody>`;
+    $("sessions").querySelectorAll("tr[data-sid]").forEach(tr =>
+      tr.addEventListener("click", () => loadDetail(tr.dataset.sid, true)));
+  }
+
+  function models() {
+    const rows = data.by_model;
+    if (!rows.length) { $("models").innerHTML = `<tr><td class="empty">Nothing yet.</td></tr>`; return; }
+    $("models").innerHTML = `<thead><tr><th>Model</th><th>In</th><th>Out</th><th>Cost</th></tr></thead><tbody>` +
+      rows.map(r => `<tr><td>${esc(r.model)}</td><td>${fmt(r.input_tokens)}</td><td>${fmt(r.output_tokens)}</td><td>${usd(r.cost_usd)}</td></tr>`).join("") +
+      `</tbody>`;
+  }
+
+  async function loadDetail(sid, scroll) {
+    selected = sid;
+    try {
+      const d = await api(`/api/sessions/${encodeURIComponent(sid)}`);
+      const s = d.session || {};
+      $("detailTitle").textContent = `Requests · ${s.name || s.project || sid.slice(0, 8)}`;
+      $("requests").innerHTML = d.requests.length
+        ? `<thead><tr><th>Time</th><th>Model</th><th>In</th><th>Out</th><th>Cache read</th><th>Cache write</th><th>Duration</th><th>Source</th></tr></thead><tbody>` +
+          d.requests.map(r => `<tr><td>${new Date(r.ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</td>
+            <td>${esc(r.model || "")}</td><td>${fmt(r.input_tokens)}</td><td>${fmt(r.output_tokens)}</td>
+            <td>${fmt(r.cache_read_tokens)}</td><td>${fmt(r.cache_creation_tokens)}</td>
+            <td>${r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + "s" : "—"}</td>
+            <td>${esc(r.agent_name || r.query_source || "")}</td></tr>`).join("") + `</tbody>`
+        : `<tr><td class="empty">No per-request events for this session. Check the OpenTelemetry settings.</td></tr>`;
+      $("detail").style.display = "block";
+      if (data) sessions();
+      if (scroll) $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (e) { $("err").textContent = e.message; $("err").style.display = "block"; }
+  }
+
+  $("range").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    hours = +b.dataset.h;
+    $("range").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    load();
+  });
+  $("withCache").addEventListener("change", () => data && chart());
+  $("acct").addEventListener("change", (e) => setAccount(e.target.value));
+  addEventListener("resize", () => data && chart());
+  load();
+  setInterval(load, 10000);
+})();
+</script>
+</body>
+</html>

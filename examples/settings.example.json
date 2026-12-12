@@ -1,0 +1,17 @@
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/json",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://127.0.0.1:8787/v1/logs",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "Authorization=Bearer CHANGE_ME",
+    "OTEL_LOGS_EXPORT_INTERVAL": "5000",
+
+    "IOMETER_URL": "http://127.0.0.1:8787",
+    "IOMETER_TOKEN": "CHANGE_ME"
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "python3 ~/claude-io-meter/app/statusline.py --account personal"
+  }
+}

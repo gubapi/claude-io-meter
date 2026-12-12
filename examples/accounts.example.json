@@ -1,0 +1,11 @@
+{
+  "tokens": {
+    "CHANGE-ME-admin-token":    { "admin": true, "note": "dashboard: sees every account" },
+    "CHANGE-ME-personal-token": { "account": "personal" },
+    "CHANGE-ME-work-token":     { "account": "work" }
+  },
+  "aliases": {
+    "me@example.com": "personal",
+    "00000000-0000-0000-0000-000000000000": "work"
+  }
+}
