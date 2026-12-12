@@ -221,6 +221,18 @@ class StatuslineTest(unittest.TestCase):
         self.assertTrue(line.startswith("[work] Opus │ ctx 34% │ 5h 83% ↻2h"), line)
         self.assertTrue(line.endswith("last ↑1.2k+48.0kc ↓850"), line)
 
+    def test_utf8_input_with_accents(self):
+        payload = json.dumps({"model": {"display_name": "Opus"}, "session_name": "Año nuevo",
+                              "workspace": {"project_dir": "C:/Users/José/Proyectos/Café"}},
+                             ensure_ascii=False).encode("utf-8")
+        e = {**os.environ, "NO_COLOR": "1", "IOMETER_DISABLE": "1"}
+        out = subprocess.run([sys.executable, str(ROOT / "app" / "statusline.py")], input=payload,
+                             capture_output=True, env=e)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(out.stdout.decode("utf-8").startswith("Opus"))
+        import statusline
+        self.assertEqual(statusline.trim(json.loads(payload), None)["project"], "Café")
+
     def test_config_file_and_precedence(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "c.json"

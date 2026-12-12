@@ -244,9 +244,10 @@ def main():
     except Exception:
         pass
     settings = load_settings(sys.argv[1:])
-    try:
-        p = json.loads(sys.stdin.read() or "{}")
-    except json.JSONDecodeError:
+    try:  # Claude Code sends UTF-8; don't let Windows decode it with the ANSI code page
+        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+        p = json.loads(raw or "{}")
+    except (json.JSONDecodeError, AttributeError):
         print("io-meter: unreadable status line input")
         return
     print(render(p, settings["account"]), flush=True)
