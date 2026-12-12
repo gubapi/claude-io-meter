@@ -194,9 +194,48 @@ def forward(p, settings):
     # bypass any HTTP(S)_PROXY so a local server isn't routed through it
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        opener.open(req, timeout=TIMEOUT).close()
+        with opener.open(req, timeout=TIMEOUT) as r:
+            server_version = r.headers.get("X-IOMeter-Version")
     except Exception:
-        pass  # never break the status line over telemetry
+        return  # never break the status line over telemetry
+    try:
+        follow_server(settings, server_version, opener)
+    except Exception:
+        pass
+
+
+SYNC_EVERY = 6 * 3600
+
+
+def follow_server(settings, server_version, opener):
+    """
+    On a computer connected to someone else's server (no server.py here), keep
+    this script and connect.py at the server's version. Checked at most every
+    6 hours; files are swapped atomically and VERSION goes last.
+    """
+    here = Path(__file__).resolve().parent
+    if not server_version or (here / "server.py").exists() or (here.parent / ".git").exists():
+        return
+    try:
+        local = (here / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        local = ""
+    if local == server_version.strip():
+        return
+    marker = here / ".last-sync"
+    if marker.exists() and time.time() - marker.stat().st_mtime < SYNC_EVERY:
+        return
+    marker.touch()
+    for name in ("statusline.py", "connect.py", "VERSION"):
+        with opener.open(f"{settings['url']}/dist/{name}", timeout=3) as r:
+            body = r.read()
+        if not body:
+            return
+        if name.endswith(".py"):
+            compile(body.decode("utf-8"), name, "exec")  # don't install something broken
+        tmp = here / (name + ".new")
+        tmp.write_bytes(body)
+        os.replace(tmp, here / name)
 
 
 def main():

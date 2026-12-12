@@ -36,7 +36,7 @@ class AdminTest(unittest.TestCase):
         t = Path(self.tmp.name)
         self.home = t / "home"
         self.home.mkdir()
-        self.envpatch = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        self.envpatch = mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)})
         self.envpatch.start()
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         self.accounts = t / "accounts.json"
@@ -152,7 +152,7 @@ class AdminTest(unittest.TestCase):
         self.assertIsNone(body.get("wire_error"), body.get("wire_error"))
         settings = json.loads((self.home / ".claude-work" / "settings.json").read_text())
         self.assertIn("statusline.py", settings["statusLine"]["command"])
-        self.assertTrue(body["wired"]["launcher"]["path"].endswith("claude-work"))
+        self.assertIn("claude-work", Path(body["wired"]["launcher"]["path"]).name)
         _, admin = self.call("GET", "/api/admin/accounts")
         self.assertEqual(admin["local"]["profiles"][0]["account"], "work")
         # revoke + disconnect undoes the wiring

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import subprocess
 import hashlib
 import hmac
 import json
@@ -61,7 +62,12 @@ try:
     import connect  # profile wiring, shared with the installers
 except Exception:  # pragma: no cover - server still runs without it
     connect = None
+try:
+    import updater
+except Exception:  # pragma: no cover
+    updater = None
 
+STARTED = time.time()
 MAX_BODY = 5 * 1024 * 1024
 DIST_FILES = {
     "statusline.py": [HERE / "statusline.py"],
@@ -757,6 +763,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-IOMeter-Version", VERSION)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -860,6 +867,11 @@ class Handler(BaseHTTPRequestHandler):
             h = "127.0.0.1"
         return f"http://{h}:{port}"
 
+    def _updater(self):
+        if not getattr(self.server, "updater", None):
+            raise HTTPError(501, "updates aren't available in this setup")
+        return self.server.updater
+
     def _admin(self):
         p = self._principal()
         if not p["admin"]:
@@ -924,7 +936,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (HERE / "dashboard.html").read_bytes(), "text/html; charset=utf-8")
             return
         if path == "/healthz":
-            self._json(200, {"ok": True, "version": VERSION})
+            self._json(200, {"ok": True, "version": VERSION, "started": STARTED})
             return
         if path.startswith("/dist/"):
             name = path[len("/dist/"):]
@@ -955,6 +967,9 @@ class Handler(BaseHTTPRequestHandler):
             if d is None:
                 raise HTTPError(404, "not found")
             self._json(200, d)
+        elif path == "/api/admin/updates":
+            self._admin()
+            self._json(200, self._updater().status())
         elif path == "/api/admin/accounts":
             self._admin()
             auth = self.server.auth
@@ -1092,6 +1107,33 @@ class Handler(BaseHTTPRequestHandler):
                                                            data.get("launcher"))})
             return
 
+        if path.startswith("/api/admin/updates"):
+            up = self._updater()
+            try:
+                if path == "/api/admin/updates":
+                    up.set_mode(data.get("mode"))
+                    self._json(200, up.status())
+                elif path == "/api/admin/updates/check":
+                    self._json(200, up.check())
+                elif path == "/api/admin/updates/apply":
+                    if not up.can_apply:
+                        raise updater.UpdateError(up.reason)
+                    if up.busy:
+                        raise updater.UpdateError("an update is already running")
+
+                    def run():
+                        try:
+                            up.apply()
+                        except Exception:
+                            pass  # recorded in the update state
+                    threading.Thread(target=run, daemon=True).start()
+                    self._json(202, {"ok": True, "started": True})
+                else:
+                    raise HTTPError(404, "not found")
+            except updater.UpdateError as e:
+                raise HTTPError(409, str(e))
+            return
+
         if path == "/api/admin/aliases":
             identity = _clean(data.get("identity"), 200)
             name = (data.get("name") or "").strip()
@@ -1135,6 +1177,7 @@ class Server(ThreadingHTTPServer):
         super().__init__(addr, Handler)
         self.store, self.auth, self.verbose = store, auth, verbose
         self.links = Links()
+        self.updater = None
         # where profile wiring keeps its records (shared with the installers)
         self.data_dir = Path(data_dir) if data_dir else (
             connect.default_data_dir() if connect else HERE.parent / "data")
@@ -1183,6 +1226,19 @@ def main():
     threading.Thread(target=pruner, daemon=True).start()
 
     srv = Server((args.host, args.port), store, auth, args.verbose, args.data_dir)
+
+    restarting = threading.Event()
+
+    def restart():
+        restarting.set()
+        threading.Thread(target=lambda: (time.sleep(0.5), srv.shutdown()), daemon=True).start()
+
+    if updater is not None:
+        try:
+            srv.updater = updater.Updater(app_dir=HERE, data_dir=srv.data_dir, restart=restart)
+            srv.updater.start()
+        except Exception as e:
+            sys.stderr.write(f"updates disabled: {e}\n")
     print(time.strftime("%Y-%m-%d %H:%M:%S"), end="  ")
     n_scoped = sum(1 for t in auth.tokens.values() if not t["admin"])
     print(f"claude-io-meter on http://{args.host}:{args.port}  db={args.db}  "
@@ -1191,6 +1247,15 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    if restarting.is_set():  # an update replaced our files: come back as the new version
+        srv.server_close()
+        store.db.close()
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), " restarting after update", flush=True)
+        if os.name == "nt":
+            subprocess.Popen([sys.executable] + sys.argv, close_fds=True,
+                             creationflags=0x00000008 | 0x00000200)
+        else:
+            os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ class ConnectTest(unittest.TestCase):
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
         self.data = Path(self.tmp.name) / "data"
-        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "")}
+        env = {"HOME": str(self.home), "USERPROFILE": str(self.home), "PATH": os.environ.get("PATH", "")}
         self.env = mock.patch.dict(os.environ, env, clear=False)
         self.env.start()
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
@@ -85,9 +85,10 @@ class ConnectTest(unittest.TestCase):
         res = self.wire(account="work", config_dir="~/.claude-work")
         self.assertTrue((self.home / ".claude-work" / "settings.json").exists())
         launcher = Path(res["launcher"]["path"])
-        self.assertEqual(launcher.name, "claude-work")
+        self.assertEqual(launcher.stem if connect.IS_WIN else launcher.name, "claude-work")
         self.assertIn("CLAUDE_CONFIG_DIR=", launcher.read_text())
-        self.assertTrue(os.access(launcher, os.X_OK))
+        if not connect.IS_WIN:
+            self.assertTrue(os.access(launcher, os.X_OK))
         connect.unwire(account="work", data_dir=self.data)
         self.assertFalse(launcher.exists())
 

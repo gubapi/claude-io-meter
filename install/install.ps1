@@ -23,6 +23,11 @@
     script in "connect" mode (-ServerUrl/-Token): it installs only Python and the
     status line there, then connects that computer's Claude Code profile.
 
+    Versions: installs the latest GitHub Release (or -Ref <branch|tag> for a
+    specific one). The server then checks weekly for a newer release and installs
+    it; change that in the dashboard, or pass -AutoUpdate release|weekly|off. The
+    updater re-runs this script with -Update from a downloaded, tested copy.
+
     When piping to iex you can't pass parameters, so each one also reads an
     environment variable (IOMETER_ACCOUNT, IOMETER_CLAUDE_DIR, IOMETER_PORT, ...).
 #>
@@ -31,13 +36,15 @@ param(
     [string]$ClaudeConfigDir = $env:IOMETER_CLAUDE_DIR,
     [int]$Port = $(if ($env:IOMETER_PORT) { [int]$env:IOMETER_PORT } else { 0 }),
     [string]$Repo = $(if ($env:IOMETER_REPO) { $env:IOMETER_REPO } else { 'gubapi/claude-io-meter' }),
-    [string]$Ref = $(if ($env:IOMETER_REF) { $env:IOMETER_REF } else { 'main' }),
+    [string]$Ref = $env:IOMETER_REF,
     [string]$SourceDir = $env:IOMETER_SOURCE,
     [string]$ServerUrl = $env:IOMETER_SERVER,
     [string]$Token = $env:IOMETER_CONNECT_TOKEN,
     [switch]$NoTelemetryConfig = ($env:IOMETER_NO_TELEMETRY -eq '1'),
     [switch]$NoLauncher = ($env:IOMETER_NO_LAUNCHER -eq '1'),
-    [switch]$SkipClaudeConfig = ($env:IOMETER_SKIP_CLAUDE -eq '1')
+    [switch]$SkipClaudeConfig = ($env:IOMETER_SKIP_CLAUDE -eq '1'),
+    [string]$AutoUpdate = $env:IOMETER_AUTO_UPDATE,
+    [switch]$Update
 )
 
 function Install-ClaudeIoMeter {
@@ -94,6 +101,7 @@ function Install-ClaudeIoMeter {
     }
 
     function Stop-IoMeterServer {
+        $script:IoMeterServerStopped = $true
         $procs = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -and $_.CommandLine -like "*$AppDir*server.py*" }
         foreach ($p in $procs) {
@@ -121,6 +129,9 @@ function Install-ClaudeIoMeter {
     $arch = $env:PROCESSOR_ARCHITECTURE
     if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
     if (-not $PyBuilds.ContainsKey($arch)) { throw "Unsupported CPU architecture: $arch (need AMD64 or ARM64)." }
+    if ($AutoUpdate -eq 'push') { $AutoUpdate = 'release' }
+    if ($AutoUpdate -and $AutoUpdate -notin 'release', 'weekly', 'off') { throw "-AutoUpdate must be release, weekly or off." }
+    if ($Update) { $SkipClaudeConfig = $true }
     if ($ConnectMode) {
         $ServerUrl = $ServerUrl.TrimEnd('/')
         if (-not $Token) { throw "-ServerUrl needs -Token (copy the command from the dashboard's Accounts panel)." }
@@ -150,17 +161,25 @@ function Install-ClaudeIoMeter {
                 try { Get-Url "$ServerUrl/dist/$f" (Join-Path $Root $f) } catch { Warn "couldn't fetch $f from the server" }
             }
         } else {
-            Step 1 "Getting the app ($Repo@$Ref)"
             if ($SourceDir) {
+                Step 1 "Getting the app"
                 $src = (Resolve-Path $SourceDir).Path
                 Info "from local folder $src"
             } else {
+                $gh = @{ 'User-Agent' = 'claude-io-meter-installer' }
+                if ($env:GITHUB_TOKEN) { $gh.Authorization = "Bearer $($env:GITHUB_TOKEN)" }
+                $what = $Ref
+                if (-not $what) {   # the latest published release; main until there is one
+                    try { $what = (Invoke-RestMethod -UseBasicParsing -Headers $gh -Uri "https://api.github.com/repos/$Repo/releases/latest").tag_name }
+                    catch { Info "no release published yet; installing main" }
+                    if (-not $what) { $what = 'main' }
+                }
+                Step 1 "Getting the app ($Repo@$what)"
                 $zip = Join-Path $tmp 'src.zip'
                 if ($env:GITHUB_TOKEN) {
-                    Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri "https://api.github.com/repos/$Repo/zipball/$Ref" `
-                        -Headers @{ Authorization = "Bearer $($env:GITHUB_TOKEN)"; 'User-Agent' = 'claude-io-meter-installer' }
+                    Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri "https://api.github.com/repos/$Repo/zipball/$what" -Headers $gh
                 } else {
-                    Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri "https://github.com/$Repo/archive/$Ref.zip"
+                    Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri "https://github.com/$Repo/archive/$what.zip"
                 }
                 Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
                 $src = (Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Directory | Select-Object -First 1).FullName
@@ -230,6 +249,18 @@ function Install-ClaudeIoMeter {
         Write-Utf8NoBom $accountsPath ($accounts | ConvertTo-Json -Depth 10)
         $clientToken = $(if ($acctToken) { $acctToken } else { $adminToken })
         $clientUrl = "http://127.0.0.1:$Port"
+
+        # automatic updates: weekly unless told otherwise; an explicit -AutoUpdate always wins
+        $configPath = Join-Path $DataDir 'config.json'
+        $config = Read-JsonFile $configPath
+        if ($null -eq $config) { $config = [pscustomobject]@{} }
+        if ($null -eq (Get-Prop $config 'updates')) { $config | Add-Member -NotePropertyName updates -NotePropertyValue ([pscustomobject]@{}) }
+        $mode = Get-Prop $config.updates 'mode'
+        if ($AutoUpdate) { $mode = $AutoUpdate } elseif (-not $mode) { $mode = 'weekly' }
+        if ($config.updates.PSObject.Properties['mode']) { $config.updates.mode = $mode }
+        else { $config.updates | Add-Member -NotePropertyName mode -NotePropertyValue $mode }
+        Write-Utf8NoBom $configPath ($config | ConvertTo-Json -Depth 5)
+        Info "automatic updates: $mode"
 
         # -------------------------------------------------------------- 4. server + autostart
         Step 4 "Starting the server on 127.0.0.1:$Port"
@@ -309,7 +340,7 @@ function Install-ClaudeIoMeter {
     foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty -Path $UninstKey -Name $k -Value 1 -PropertyType DWord -Force | Out-Null }
     New-ItemProperty -Path $UninstKey -Name 'EstimatedSize' -Value $sizeKb -PropertyType DWord -Force | Out-Null
 
-    $newState = [ordered]@{ version = $Version; python = "$PyVersion-$arch"; repo = $Repo; ref = $Ref
+    $newState = [ordered]@{ version = $Version; python = "$PyVersion-$arch"; repo = $Repo
                             mode = $(if ($ConnectMode -and -not $hasServer) { 'client' } else { 'server' })
                             installedAt = (Get-Date).ToString('o') }
     if (-not $ConnectMode) { $newState.port = $Port } elseif (Get-Prop $state 'port') { $newState.port = $state.port }
@@ -326,14 +357,26 @@ function Install-ClaudeIoMeter {
     if (-not $SkipClaudeConfig) {
         Write-Host "  Next:       start a new Claude Code session; the meter appears in its status line."
     }
+    if ($Update) { Write-Host "  Updated to $Version." }
     Write-Host "  Uninstall:  Settings > Apps > Installed apps > $DisplayName" -ForegroundColor DarkGray
     Write-Host ""
 }
 
+$script:IoMeterServerStopped = $false
+$global:IoMeterInstallFailed = $false
 try {
     Install-ClaudeIoMeter
 } catch {
+    $global:IoMeterInstallFailed = $true
     Write-Host ""
     Write-Host "  Install failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host ""
+    # never leave the meter down: if we stopped the server, start whatever is installed
+    if ($script:IoMeterServerStopped) {
+        $run = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ClaudeIoMeter' -ErrorAction SilentlyContinue).ClaudeIoMeter
+        if ($run) {
+            Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c start `"`" $run" -WindowStyle Hidden
+            Write-Host "  The previous server was started again." -ForegroundColor DarkGray
+        }
+    }
 }

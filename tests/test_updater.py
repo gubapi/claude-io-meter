@@ -1,0 +1,331 @@
+"""
+Automatic updates from GitHub Releases, tested against a local fake of the
+GitHub API and codeload. Nothing here talks to the real GitHub.
+"""
+import http.client
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "app"))
+
+import server  # noqa: E402
+import updater  # noqa: E402
+
+REPO = "o/r"
+
+
+def build_zip(tag, version=None, server_py=None, extra=None):
+    """A GitHub-style tag archive: one top folder holding the repo."""
+    version = version or tag.lstrip("v")
+    buf = io.BytesIO()
+    top = f"r-{tag.lstrip('v')}/"
+    with zipfile.ZipFile(buf, "w") as z:
+        for sub in ("app", "install"):
+            for f in (ROOT / sub).iterdir():
+                if not f.is_file() or f.suffix not in (".py", ".html", ".ps1", ""):
+                    continue
+                data = f.read_bytes()
+                if sub == "app" and f.name == "VERSION":
+                    data = (version + "\n").encode()
+                if sub == "app" and f.name == "server.py" and server_py is not None:
+                    data = server_py.encode()
+                z.writestr(top + f"{sub}/{f.name}", data)
+        z.writestr(top + "README.md", "readme")
+        for name, data in (extra or {}).items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.release = None   # dict for /releases/latest, or None -> 404
+        self.zips = {}        # tag -> bytes
+        self.requests = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body=b"", ctype="application/json", headers=None):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                outer.requests.append(self.path)
+                p = self.path
+                if p == f"/api/repos/{REPO}/releases/latest":
+                    if not outer.release:
+                        return self._send(404, b'{"message":"Not Found"}')
+                    etag = f'"{outer.release["tag_name"]}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        return self._send(304)
+                    return self._send(200, json.dumps(outer.release).encode(), headers={"ETag": etag})
+                prefix = f"/codeload/{REPO}/zip/refs/tags/"
+                if p.startswith(prefix) and p[len(prefix):] in outer.zips:
+                    return self._send(200, outer.zips[p[len(prefix):]], "application/zip")
+                self._send(404, b"{}")
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def publish(self, tag, **zip_kw):
+        self.release = {"tag_name": tag, "name": f"Release {tag}", "body": f"Notes for {tag}",
+                        "published_at": "2026-12-12T20:00:00Z",
+                        "html_url": f"https://github.com/{REPO}/releases/tag/{tag}"}
+        self.zips[tag] = build_zip(tag, **zip_kw)
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class UpdaterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gh = FakeGitHub()
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.gh.close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "claude-io-meter"
+        shutil.copytree(ROOT / "app", self.root / "app",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.db*", "accounts.json"))
+        (self.root / "app" / "VERSION").write_text("0.4.0\n")
+        self.data = self.root / "data"
+        self.restarts = 0
+        self.gh.requests.clear()
+        self.gh.release = None
+        self.gh.zips.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make(self, kind="files"):
+        def restart():
+            self.restarts += 1
+        return updater.Updater(app_dir=self.root / "app", data_dir=self.data, restart=restart,
+                               log=lambda m: None, api=self.gh.base + "/api",
+                               download=self.gh.base + "/codeload", repo=REPO, kind=kind)
+
+    def version(self):
+        return (self.root / "app" / "VERSION").read_text().strip()
+
+    # ------------------------------------------------------------------
+    def test_versions(self):
+        self.assertTrue(updater.is_newer("v0.4.1", "0.4.0"))
+        self.assertTrue(updater.is_newer("v0.10.0", "0.9.9"))
+        self.assertFalse(updater.is_newer("v0.4.0", "0.4.0"))
+        self.assertFalse(updater.is_newer("v0.3.9", "0.4.0"))
+        self.assertTrue(updater.is_newer("v0.1.0", "dev"))
+        self.assertFalse(updater.is_newer("nightly", "0.4.0"))
+
+    def test_no_releases_yet(self):
+        s = self.make().check()
+        self.assertTrue(s["no_releases"])
+        self.assertFalse(s["available"])
+
+    def test_same_or_older_release_is_not_offered(self):
+        self.gh.publish("v0.4.0")
+        self.assertFalse(self.make().check()["available"])
+        self.gh.publish("v0.3.2")
+        u = self.make()
+        self.assertFalse(u.check()["available"])
+        with self.assertRaises(updater.UpdateError):
+            u.apply("v0.3.2")  # never downgrade, even when asked
+        self.assertEqual(self.version(), "0.4.0")
+
+    def test_new_release_is_downloaded_tested_and_installed(self):
+        self.gh.publish("v0.5.0")
+        u = self.make()
+        s = u.check()
+        self.assertTrue(s["available"])
+        self.assertEqual(s["latest"]["name"], "Release v0.5.0")
+        self.assertEqual(s["latest"]["notes"], "Notes for v0.5.0")
+        u.apply()
+        self.assertEqual(self.version(), "0.5.0")
+        self.assertEqual((self.root / "app.previous" / "VERSION").read_text().strip(), "0.4.0")
+        self.assertEqual(self.restarts, 1)
+        st = u.status()
+        self.assertTrue(st["last_result"]["ok"])
+        self.assertFalse(st["available"])
+        self.assertEqual(list(self.data.glob("iometer-update-*")), [])
+
+    def test_broken_release_is_refused_and_not_retried(self):
+        self.gh.publish("v0.6.0", server_py="def broken(:\n")
+        u = self.make()
+        u.set_mode("release")
+        self.assertTrue(u.check()["available"])
+        with self.assertRaises(updater.UpdateError) as cm:
+            u.apply()
+        self.assertIn("compile", str(cm.exception))
+        self.assertEqual(self.version(), "0.4.0")
+        self.assertEqual(self.restarts, 0)
+        self.assertFalse(u.status()["last_result"]["ok"])
+        u._save(last_check=0)   # the next scheduled run leaves the same release alone
+        n = len(self.gh.requests)
+        u.tick()
+        self.assertFalse(any("/codeload/" in r for r in self.gh.requests[n:]))
+
+    def test_release_whose_version_file_disagrees_is_refused(self):
+        self.gh.publish("v0.7.0", version="0.6.9")  # would loop forever if installed
+        u = self.make()
+        u.check()
+        with self.assertRaises(updater.UpdateError) as cm:
+            u.apply()
+        self.assertIn("contains app/VERSION 0.6.9", str(cm.exception))
+
+    def test_unsafe_archive_is_refused(self):
+        self.gh.publish("v0.8.0", extra={"../evil.txt": "x"})
+        u = self.make()
+        u.check()
+        with self.assertRaises(updater.UpdateError):
+            u.apply()
+        self.assertFalse((Path(self.tmp.name) / "evil.txt").exists())
+
+    def test_hourly_check_is_conditional(self):
+        self.gh.publish("v0.4.0")
+        u = self.make()
+        u.check()
+        u.check()
+        self.assertEqual(u.state().get("etag"), '"v0.4.0"')
+        self.assertEqual(u.status()["latest"]["tag"], "v0.4.0")  # kept across the 304
+
+    def test_schedule_follows_the_mode(self):
+        u = self.make()
+        u.tick()                                   # mode off: no network at all
+        self.assertEqual(self.gh.requests, [])
+        u.set_mode("weekly")
+        u._save(last_check=time.time() - 3 * 86400)
+        u.tick()                                   # checked 3 days ago: not yet
+        self.assertEqual(self.gh.requests, [])
+        self.gh.publish("v0.9.0")
+        u._save(last_check=time.time() - 8 * 86400)
+        u.tick()                                   # a week has passed: check and install
+        self.assertEqual(self.version(), "0.9.0")
+        u.set_mode("release")
+        self.assertEqual(u.mode, "release")
+        with self.assertRaises(updater.UpdateError):
+            u.set_mode("hourly")
+
+    def test_old_push_setting_reads_as_release(self):
+        self.data.mkdir(parents=True)
+        (self.data / "config.json").write_text(json.dumps({"updates": {"mode": "push"}}))
+        self.assertEqual(self.make().mode, "release")
+
+    def test_git_checkout_only_checks(self):
+        (self.root / ".git").mkdir()
+        u = updater.Updater(app_dir=self.root / "app", data_dir=self.data, log=lambda m: None,
+                            api=self.gh.base + "/api", repo=REPO)
+        self.assertEqual(u.kind, "git")
+        self.assertFalse(u.status()["can_apply"])
+        with self.assertRaises(updater.UpdateError):
+            u.apply("v9.0.0")
+
+    def test_admin_endpoints(self):
+        self.gh.publish("v0.5.0")
+        srv = server.Server(("127.0.0.1", 0), server.Store(":memory:"),
+                            server.Auth("adm", self.data / "accounts.json"), False, data_dir=self.data)
+        srv.updater = self.make()
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def call(method, path, body=None):
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=20)
+                c.request(method, path, body=json.dumps(body).encode() if body is not None else None,
+                          headers={"Authorization": "Bearer adm", "Content-Type": "application/json"})
+                r = c.getresponse()
+                out = (r.status, json.loads(r.read() or b"null"), r.getheader("X-IOMeter-Version"))
+                c.close()
+                return out
+            status, body, ver = call("GET", "/api/admin/updates")
+            self.assertEqual((status, body["mode"], body["version"]), (200, "off", "0.4.0"))
+            self.assertTrue(ver)
+            self.assertEqual(call("POST", "/api/admin/updates", {"mode": "release"})[1]["mode"], "release")
+            self.assertEqual(call("POST", "/api/admin/updates", {"mode": "nope"})[0], 409)
+            status, body, _ = call("POST", "/api/admin/updates/check", {})
+            self.assertTrue(body["available"])
+            self.assertEqual(call("POST", "/api/admin/updates/apply", {})[0], 202)
+            for _ in range(100):
+                if self.version() == "0.5.0" and self.restarts:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(self.version(), "0.5.0")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.store.db.close()
+
+
+class FollowServerTest(unittest.TestCase):
+    """A status line on another computer picks up its server's version."""
+
+    def test_statusline_follows_server_version(self):
+        new_sl = (ROOT / "app" / "statusline.py").read_text() + "\n# v9\n"
+        files = {"statusline.py": new_sl, "connect.py": (ROOT / "app" / "connect.py").read_text(),
+                 "VERSION": "9.9.9\n"}
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("X-IOMeter-Version", "9.9.9")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_GET(self):
+                body = files.get(self.path.rsplit("/", 1)[1], "").encode()
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Path(tmp) / "app"
+                app.mkdir()
+                shutil.copy(ROOT / "app" / "statusline.py", app / "statusline.py")
+                (app / "VERSION").write_text("0.3.0\n")
+                env = {**os.environ, "NO_COLOR": "1", "IOMETER_TIMEOUT": "3",
+                       "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+                url = f"http://127.0.0.1:{srv.server_address[1]}"
+                subprocess.run([sys.executable, str(app / "statusline.py"), "--url", url],
+                               input="{}", capture_output=True, text=True, env=env, timeout=20,
+                               encoding="utf-8")
+                self.assertEqual((app / "VERSION").read_text().strip(), "9.9.9")
+                self.assertTrue((app / "statusline.py").read_text().endswith("# v9\n"))
+                self.assertTrue((app / "connect.py").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

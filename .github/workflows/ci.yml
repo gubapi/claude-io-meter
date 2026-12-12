@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:   # the release workflow runs this first
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m unittest discover -s tests -v
+
+  windows-installer:
+    name: Windows install / upgrade / uninstall
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install from this checkout (PowerShell 5.1)
+        shell: powershell
+        run: |
+          $profileDir = Join-Path $env:RUNNER_TEMP 'claude-ci'
+          & .\install\install.ps1 -SourceDir $PWD -Account ci -ClaudeConfigDir $profileDir -AutoUpdate off
+          if ($global:IoMeterInstallFailed) { throw 'installer reported a failure' }
+
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
+          if (-not $h.ok) { throw 'server is not healthy' }
+          "server $($h.version) is up"
+
+          $s = Get-Content (Join-Path $profileDir 'settings.json') -Raw | ConvertFrom-Json
+          if ($s.statusLine.command -notlike '*statusline.py*') { throw 'status line was not set' }
+          if ($s.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT -ne 'http://127.0.0.1:8787/v1/logs') { throw 'telemetry was not set' }
+          if (-not (Test-Path (Join-Path $root 'bin\claude-ci.cmd'))) { throw 'claude-ci launcher missing' }
+
+          $u = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\claude-io-meter'
+          if ($u.DisplayName -ne 'Claude I/O Meter') { throw 'Apps entry missing' }
+          if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').ClaudeIoMeter -notlike '*server.py*') { throw 'autostart missing' }
+
+          # the status line command, run the way Claude Code would
+          $client = Join-Path $root 'data\clients\ci.json'
+          $line = '{"session_id":"ci-1","model":{"display_name":"Opus"},"context_window":{"used_percentage":12}}' |
+                  & (Join-Path $root 'python\python.exe') (Join-Path $root 'app\statusline.py') --config $client
+          "status line: $line"
+          if ($line -notlike '*Opus*') { throw 'status line did not render' }
+
+      - name: Upgrade in place (what the updater runs)
+        shell: powershell
+        run: |
+          $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
+          & .\install\install.ps1 -SourceDir $PWD -Update
+          if ($global:IoMeterInstallFailed) { throw 'update reported a failure' }
+          Start-Sleep 2
+          $after = Invoke-RestMethod http://127.0.0.1:8787/healthz
+          if ($after.started -eq $before) { throw 'server was not restarted' }
+          $s = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
+          if ($s.statusLine.command -notlike '*statusline.py*') { throw 'update lost the status line' }
+
+      - name: Uninstall (what Settings > Apps runs)
+        shell: powershell
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $cmd = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\claude-io-meter').QuietUninstallString
+          $argline = ($cmd -replace '^powershell\.exe ', '') + ' -PurgeData'
+          "running: powershell.exe $argline"
+          Start-Process -Wait -FilePath powershell.exe -ArgumentList $argline
+          Start-Sleep 5
+          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\claude-io-meter') { throw 'Apps entry left behind' }
+          if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').PSObject.Properties['ClaudeIoMeter']) { throw 'autostart left behind' }
+          if (Test-Path $root) { Get-ChildItem -Recurse $root | Select-Object FullName; throw 'install folder left behind' }
+          $s = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
+          if ($s.PSObject.Properties['statusLine']) { throw 'status line left behind' }
+          if ($s.PSObject.Properties['env']) { throw 'env left behind' }
+          try { Invoke-RestMethod http://127.0.0.1:8787/healthz -TimeoutSec 3; throw 'server still running' } catch { 'server stopped' }
+
+      - name: Logs
+        if: always()
+        shell: powershell
+        run: Get-ChildItem "$env:LOCALAPPDATA\Programs\claude-io-meter\data\*.log" -ErrorAction SilentlyContinue | ForEach-Object { "== $_"; Get-Content $_ }

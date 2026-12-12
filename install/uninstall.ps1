@@ -157,6 +157,9 @@ Remove-Item -LiteralPath $Shortcut -Force -ErrorAction SilentlyContinue
 Remove-Item -Path $UninstKey -Recurse -Force -ErrorAction SilentlyContinue
 Say "    removed Start menu shortcut and Apps entry" 'DarkGray'
 
+Get-ChildItem -LiteralPath $DataDir -Directory -Filter 'iometer-update-*' -ErrorAction SilentlyContinue |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
 if (Test-Path -LiteralPath $Root) {
     if ($keepData) {
         Get-ChildItem -LiteralPath $Root -Force | Where-Object { $_.Name -ne 'data' } |
@@ -171,7 +174,7 @@ if (Test-Path -LiteralPath $Root) {
     if ($leftover) {
         $target = $(if ($keepData) { $AppDir } else { $Root })
         Start-Process -WindowStyle Hidden -FilePath "$env:SystemRoot\System32\cmd.exe" `
-            -ArgumentList "/c timeout /t 3 /nobreak >nul & rmdir /s /q `"$target`" & rmdir /s /q `"$Root\python`" & del /q `"$Root\*.ps1`""
+            -ArgumentList "/c ping -n 4 127.0.0.1 >nul & rmdir /s /q `"$target`" & rmdir /s /q `"$Root\python`" & rmdir /s /q `"$Root\bin`" & del /q `"$Root\*.ps1`" & rmdir `"$Root`""
     }
 }
 

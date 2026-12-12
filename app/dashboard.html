@@ -109,6 +109,17 @@
   .inline-form { display:flex; gap:6px; }
   .inline-form input { width:120px; background:var(--base); color:var(--text); border:1px solid var(--s0);
                        border-radius:6px; padding:3px 7px; font:inherit; font-size:12px; }
+  .dot-new { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--peach);
+             margin-left:6px; vertical-align:middle; }
+  .dot-new[hidden] { display:none; }
+  .radio { display:flex; gap:8px; align-items:flex-start; padding:7px 0; cursor:pointer; }
+  .radio input { margin-top:3px; }
+  .radio small { display:block; color:var(--o0); font-size:12px; }
+  .kv { display:grid; grid-template-columns:120px 1fr; gap:4px 12px; font-size:13px; }
+  .kv dt { color:var(--sub); }
+  .kv dd { margin:0; }
+  .newver { background:var(--base); border:1px solid var(--s0); border-radius:8px; padding:10px 12px; margin-top:12px;
+            display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
   .err { background:#3b1f2b; border-color:var(--red); color:var(--red); margin-bottom:12px; display:none; }
 </style>
 </head>
@@ -119,6 +130,7 @@
     <div class="spacer"></div>
     <select id="acct" style="display:none" aria-label="Account"></select>
     <button class="btn" id="acctBtn" style="display:none">Accounts</button>
+    <button class="btn" id="updBtn" style="display:none">Updates<span class="dot-new" id="updDot" hidden></span></button>
     <div class="seg" id="range">
       <button data-h="24" class="on">24h</button><button data-h="168">7d</button><button data-h="720">30d</button>
     </div>
@@ -271,6 +283,7 @@
     const t = data.totals, L = data.limits || {};
     accountUI();
     $("acctBtn").style.display = data.admin && !data.scoped ? "" : "none";
+    if (data.admin && !data.scoped && !updChecked) { updChecked = true; refreshUpdateDot(); }
     const perAccount = multi() && !account;
     $("limits1").style.display = perAccount ? "none" : "";
     $("limitsN").style.display = perAccount ? "" : "none";
@@ -469,6 +482,100 @@
   $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) modal.close(); });
   addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("overlay").hidden) modal.close(); });
   $("acctBtn").addEventListener("click", () => { modal.open(); showAccounts(); });
+
+  // ---------------------------------------------------------------- updates
+  let updChecked = false;
+  async function refreshUpdateDot() {
+    try {
+      const u = await send("GET", "/api/admin/updates");
+      $("updBtn").style.display = "";
+      $("updDot").hidden = !u.available;
+    } catch { /* not available in this setup */ }
+  }
+  setInterval(() => { if (updChecked) refreshUpdateDot(); }, 10 * 60 * 1000);
+  $("updBtn").addEventListener("click", () => { modal.open(); showUpdates(); });
+
+  async function showUpdates(flash, flashErr) {
+    $("mTitle").textContent = "Updates";
+    let u;
+    try { u = await send("GET", "/api/admin/updates"); }
+    catch (e) { $("mBody").innerHTML = `<div class="warn">${esc(e.message)}</div>`; return; }
+    $("updDot").hidden = !u.available;
+    const modes = [
+      ["off", "Off", "Only when you click “Check now”."],
+      ["weekly", "Weekly", "Checks once a week and installs a newer release."],
+      ["release", "As soon as a new release is published", "Checks GitHub every hour."],
+    ];
+    const lr = u.last_result;
+    const L = u.latest || {};
+    $("mBody").innerHTML = `
+      ${flash ? `<div class="${flashErr ? "warn" : "ok-line"}">${esc(flash)}</div>` : ""}
+      <dl class="kv">
+        <dt>Installed</dt><dd>${esc(u.version)}</dd>
+        <dt>Releases from</dt><dd><a href="${esc(u.releases_url)}" target="_blank" rel="noopener" style="color:var(--lav)">${esc(u.repo)}</a></dd>
+        <dt>Last checked</dt><dd>${u.last_check ? ago(u.last_check) : "never"}${u.check_error ? ` <span class="warn">${esc(u.check_error)}</span>` : ""}</dd>
+        ${lr ? `<dt>Last update</dt><dd>${lr.ok
+            ? `<span style="color:var(--green)">installed</span> ${esc(lr.version || lr.tag || "")} ${ago(lr.at)}`
+            : `<span style="color:var(--red)">failed</span> ${ago(lr.at)}: ${esc(lr.error || "")}`}</dd>` : ""}
+      </dl>
+      ${u.pending ? `<div class="newver"><span>Installing ${esc(u.pending.tag)}… the server restarts when it's done.</span></div>`
+        : u.available ? `<div class="newver"><span><b>${esc(L.name || L.tag)}</b> is available
+            ${L.date ? `<span class="muted">· released ${ago(Date.parse(L.date) / 1000)}</span>` : ""}
+            ${L.url ? `<br><a href="${esc(L.url)}" target="_blank" rel="noopener" style="color:var(--lav);font-size:13px">Release notes</a>` : ""}</span>
+            ${u.can_apply ? `<button class="btn primary" id="uApply">Update now</button>` : ""}</div>`
+        : u.no_releases ? `<div class="newver"><span class="muted">No releases have been published yet.</span></div>`
+        : u.last_check ? `<div class="newver"><span style="color:var(--green)">You're up to date.</span></div>` : ""}
+      ${u.can_apply ? "" : `<div class="warn" style="margin-top:12px">${esc(u.reason)}</div>`}
+      <div class="sect"><h4>Install updates automatically</h4>
+        ${modes.map(([v, label, hint]) => `
+          <label class="radio"><input type="radio" name="umode" value="${v}" ${u.mode === v ? "checked" : ""} ${!u.can_apply && v !== "off" ? "disabled" : ""}>
+            <span>${label}<small>${hint}</small></span></label>`).join("")}
+        <p class="muted">Only published releases are installed, never older ones. Updates keep your data, keys and settings,
+          and each one is downloaded and tested before it replaces anything. Other computers connected to this server
+          follow its version on their own.</p>
+      </div>
+      <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn" id="uCheck">Check now</button><button class="btn primary" id="uDone">Done</button></div>`;
+
+    $("mBody").querySelectorAll("input[name=umode]").forEach(r => r.addEventListener("change", async () => {
+      try { await send("POST", "/api/admin/updates", { mode: r.value }); showUpdates("Saved."); }
+      catch (e) { showUpdates(e.message, true); }
+    }));
+    $("uCheck").addEventListener("click", async () => {
+      $("uCheck").disabled = true; $("uCheck").textContent = "Checking…";
+      try { const r = await send("POST", "/api/admin/updates/check", {});
+            showUpdates(r.available ? "A new version is available." : "You're up to date."); }
+      catch (e) { showUpdates(e.message, true); }
+    });
+    $("uDone").addEventListener("click", modal.close);
+    if ($("uApply")) $("uApply").addEventListener("click", applyUpdate);
+  }
+
+  async function applyUpdate() {
+    $("uApply").disabled = true; $("uApply").textContent = "Updating…";
+    let before = null;
+    try { before = (await (await fetch("/healthz", { cache: "no-store" })).json()).started; } catch { }
+    try { await send("POST", "/api/admin/updates/apply", {}); }
+    catch (e) { showUpdates(e.message, true); return; }
+    const started = Date.now();
+    const note = document.createElement("p");
+    note.className = "muted"; note.textContent = "Downloading and testing the new version. This page reloads when it's back.";
+    $("mBody").appendChild(note);
+    const poll = async () => {
+      if (Date.now() - started > 4 * 60 * 1000) { showUpdates("Still not back after 4 minutes. Check data/update.log.", true); return; }
+      try {
+        const r = await fetch("/healthz", { cache: "no-store" });
+        const h = r.ok ? await r.json() : null;
+        if (h && before && h.started !== before) { location.reload(); return; }  // a new server process
+        const u = await send("GET", "/api/admin/updates").catch(() => null);
+        if (u && u.last_result && !u.last_result.ok && !u.busy && u.last_result.at * 1000 > started) {
+          showUpdates("The update didn't install: " + (u.last_result.error || ""), true); return;
+        }
+      } catch { /* restarting */ }
+      setTimeout(poll, 2000);
+    };
+    setTimeout(poll, 2000);
+  }
 
   function adoptAdminToken(t) {
     token = t; headers = { Authorization: "Bearer " + t };

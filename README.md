@@ -25,6 +25,7 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 - [Install on Windows](#install-on-windows)
 - [Uninstall](#uninstall)
 - [Multiple accounts](#multiple-accounts)
+- [Automatic updates](#automatic-updates)
 - [macOS, Linux and Docker](#macos-linux-and-docker)
 - [How it works](#how-it-works)
 - [Staying inside Anthropic's terms](#staying-inside-anthropics-terms)
@@ -32,6 +33,7 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 - [HTTP API](#http-api)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
+- [Publishing a release](#publishing-a-release)
 
 ## What you get
 
@@ -48,6 +50,9 @@ stores everything in a local SQLite file, and installs on Windows with one line.
   Another computer gets a one-line command to paste.
 - **Several accounts on one server**: personal and work profiles, or teammates. Each
   account gets its own key, and that key can only see its own data.
+- **Updates itself**: installs follow this repo's GitHub Releases, weekly or within an
+  hour of a new release. Each release is tested before it replaces anything, and
+  computers connected to your server follow its version.
 - **Self-hosted and private**: SQLite on your own machine. No prompts, code or file
   paths are ever stored.
 - **No dependencies**: Python standard library only. On Windows, the installer
@@ -83,7 +88,9 @@ Everything stays inside your user profile:
 If Claude Code already sends telemetry somewhere else (a company collector, say), the
 installer leaves that alone and wires only the status line.
 
-Run the same line again to upgrade. Your data and tokens are kept.
+It installs the latest [release](https://github.com/gubapi/claude-io-meter/releases),
+and from then on [updates itself](#automatic-updates). Running the same line again also
+upgrades, and your data and keys are kept.
 </details>
 
 <details>
@@ -106,7 +113,8 @@ Or invoke the script as a script block to use normal parameters:
 | `-Account` | `IOMETER_ACCOUNT` | none | name this Claude Code profile's account (gets its own key) |
 | `-ClaudeConfigDir` | `IOMETER_CLAUDE_DIR` | `$env:CLAUDE_CONFIG_DIR` or `~\.claude` | which Claude Code profile to wire |
 | `-Port` | `IOMETER_PORT` | `8787` | local port |
-| `-Ref` | `IOMETER_REF` | `main` | branch or tag to install |
+| `-Ref` | `IOMETER_REF` | latest release | a specific tag or branch to install |
+| `-AutoUpdate` | `IOMETER_AUTO_UPDATE` | `weekly` | `release` (hourly check), `weekly` or `off` |
 | `-NoTelemetryConfig` | `IOMETER_NO_TELEMETRY=1` | off | status line only |
 | `-SkipClaudeConfig` | `IOMETER_SKIP_CLAUDE=1` | off | don't touch Claude Code settings at all |
 | `-NoLauncher` | `IOMETER_NO_LAUNCHER=1` | off | don't create a `claude-<account>` command |
@@ -194,6 +202,41 @@ On Windows the installer takes `-Account work -ClaudeConfigDir "$HOME\.claude-wo
 
 > **Fair use:** tracking several accounts you're entitled to use is fine. Using several
 > accounts to get around usage limits is not allowed by Anthropic's usage policy.
+
+## Automatic updates
+
+Installs follow this repo's **GitHub Releases**. Only versions published as a release
+are installed. Pushes to `main` are not, and an install never moves to an older version.
+
+Choose how often in the dashboard under **Updates**. An orange dot appears there when a
+new version is out.
+
+| Setting | What happens |
+|---|---|
+| **Weekly** *(default)* | checks once a week and installs a newer release |
+| **As soon as a new release is published** | checks every hour, so a release arrives within about an hour |
+| **Off** | only when you click **Check now** → **Update now** |
+
+GitHub can't reach into your computer, so "as soon as published" means a cheap hourly
+check. It's one conditional request that GitHub doesn't count against its rate limit
+when nothing changed.
+
+Every update is downloaded and **tested before it replaces anything**. Its version must
+match its release tag, every file must compile, and the new server must start and open
+a database in a separate process. Only then is it installed:
+
+- **Windows:** the new installer runs in update mode. It keeps your data, keys and
+  Claude Code settings, refreshes the bundled Python if needed, and restarts the server.
+  The log is in `data\update.log`. If anything fails, the previous server is started
+  again.
+- **Linux/macOS service or plain copy:** the app folder is backed up to `app.previous`,
+  the new files are copied in, and the server restarts itself.
+- **Git checkouts and Docker** aren't changed in place. The dashboard still tells you
+  when there's a new release, and you update with `git pull` or a new image.
+
+**Computers connected to your server** (through an Accounts link) keep their status
+line at the server's version on their own. They check at most every 6 hours, and only
+when the versions differ.
 
 ## macOS, Linux and Docker
 
@@ -295,6 +338,9 @@ variables. If the server is down, the status line still draws.
 | `POST /api/admin/accounts/<name>/link` | fresh connect commands for another computer |
 | `POST /api/admin/aliases` `{identity, name}` | name a sign-in and move its history |
 | `DELETE /api/admin/accounts/<name>?disconnect=1` | revoke its key (and undo the profile on this computer) |
+| `GET /api/admin/updates` | installed version, latest release, mode, last result |
+| `POST /api/admin/updates` `{mode}` | `off`, `weekly` or `release` |
+| `POST /api/admin/updates/check` · `/apply` | check GitHub now · install the newer release now |
 | `GET /connect/<code>.ps1` · `.sh` | the one-line setup scripts (no auth needed, expire after 15 minutes) |
 | `GET /dist/<file>` | `statusline.py`, `connect.py`, installer scripts, for connect mode |
 
@@ -339,12 +385,33 @@ python3 tools/fake_feed.py --multi          # two simulated accounts
 ```
 
 ```
-app/        server.py · statusline.py · connect.py · dashboard.html · VERSION
+app/        server.py · statusline.py · connect.py · updater.py · dashboard.html · VERSION
 install/    install.ps1 · uninstall.ps1   (Windows, per-user)
 tools/      fake_feed.py                  (simulated Claude Code data)
-tests/      test_server.py · test_admin.py · test_connect.py
+tests/      test_server.py · test_admin.py · test_connect.py · test_updater.py
+.github/    CI on every push · release workflow on v* tags
 examples/   settings.example.json · accounts.example.json
 ```
+
+## Publishing a release
+
+Releases are what installs update to, so publishing one is deliberate:
+
+```bash
+echo 0.4.1 > app/VERSION
+git commit -am "v0.4.1: what changed"
+git tag v0.4.1
+git push origin main v0.4.1
+```
+
+The [Release workflow](.github/workflows/release.yml) then does three things:
+
+1. checks that the tag matches `app/VERSION`
+2. runs the tests on Linux, Windows and macOS, plus a real install → upgrade →
+   uninstall on Windows
+3. publishes the GitHub release with generated notes
+
+If any step fails, nothing is published, so no install sees it.
 
 ## License
 

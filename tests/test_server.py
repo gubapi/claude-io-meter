@@ -206,7 +206,8 @@ class StatuslineTest(unittest.TestCase):
     def run_sl(self, payload, *args, env=None):
         e = {**os.environ, "NO_COLOR": "1", "IOMETER_DISABLE": "1", **(env or {})}
         out = subprocess.run([sys.executable, str(ROOT / "app" / "statusline.py"), *args],
-                             input=json.dumps(payload), capture_output=True, text=True, env=e)
+                             input=json.dumps(payload), capture_output=True, text=True, env=e,
+                             encoding="utf-8")
         return out.stdout.strip()
 
     def test_render(self):
