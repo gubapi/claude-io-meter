@@ -131,7 +131,7 @@ class UpdaterTest(unittest.TestCase):
                                download=self.gh.base + "/codeload", repo=REPO, kind=kind)
 
     def version(self):
-        return (self.root / "app" / "VERSION").read_text().strip()
+        return (self.root / "app" / "VERSION").read_text(encoding="utf-8").strip()
 
     # ------------------------------------------------------------------
     def test_versions(self):
@@ -166,7 +166,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(s["latest"]["notes"], "Notes for v0.5.0")
         u.apply()
         self.assertEqual(self.version(), "0.5.0")
-        self.assertEqual((self.root / "app.previous" / "VERSION").read_text().strip(), "0.4.0")
+        self.assertEqual((self.root / "app.previous" / "VERSION").read_text(encoding="utf-8").strip(), "0.4.0")
         self.assertEqual(self.restarts, 1)
         st = u.status()
         self.assertTrue(st["last_result"]["ok"])
@@ -282,8 +282,8 @@ class FollowServerTest(unittest.TestCase):
     """A status line on another computer picks up its server's version."""
 
     def test_statusline_follows_server_version(self):
-        new_sl = (ROOT / "app" / "statusline.py").read_text() + "\n# v9\n"
-        files = {"statusline.py": new_sl, "connect.py": (ROOT / "app" / "connect.py").read_text(),
+        new_sl = (ROOT / "app" / "statusline.py").read_text(encoding="utf-8") + "\n# v9\n"
+        files = {"statusline.py": new_sl, "connect.py": (ROOT / "app" / "connect.py").read_text(encoding="utf-8"),
                  "VERSION": "9.9.9\n"}
 
         class H(BaseHTTPRequestHandler):
@@ -319,8 +319,8 @@ class FollowServerTest(unittest.TestCase):
                 subprocess.run([sys.executable, str(app / "statusline.py"), "--url", url],
                                input="{}", capture_output=True, text=True, env=env, timeout=20,
                                encoding="utf-8")
-                self.assertEqual((app / "VERSION").read_text().strip(), "9.9.9")
-                self.assertTrue((app / "statusline.py").read_text().endswith("# v9\n"))
+                self.assertEqual((app / "VERSION").read_text(encoding="utf-8").strip(), "9.9.9")
+                self.assertTrue((app / "statusline.py").read_text(encoding="utf-8").endswith("# v9\n"))
                 self.assertTrue((app / "connect.py").exists())
         finally:
             srv.shutdown()

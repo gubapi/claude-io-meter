@@ -272,6 +272,7 @@ function Install-ClaudeIoMeter {
         $logPath = Join-Path $DataDir 'server.log'
         $serverArgs = @("`"$AppDir\server.py`"", '--port', $Port, '--db', "`"$dbPath`"",
                         '--accounts', "`"$accountsPath`"", '--data-dir', "`"$DataDir`"", '--log', "`"$logPath`"")
+        if (-not (Test-Path $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }   # missing on brand-new profiles
         Set-ItemProperty -Path $RunKey -Name $RunValue -Value ("`"$PywExe`" " + ($serverArgs -join ' '))
         Start-Process -FilePath $PywExe -ArgumentList $serverArgs -WindowStyle Hidden -WorkingDirectory $Root
         $ok = $false

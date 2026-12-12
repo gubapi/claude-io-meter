@@ -29,7 +29,7 @@ class ConnectTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def settings(self, d=".claude"):
-        return json.loads((self.home / d / "settings.json").read_text())
+        return json.loads((self.home / d / "settings.json").read_text(encoding="utf-8"))
 
     def wire(self, **kw):
         return connect.wire("http://127.0.0.1:8787", kw.pop("token", "tok"),
@@ -44,7 +44,7 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(s["env"]["OTEL_EXPORTER_OTLP_LOGS_HEADERS"], "Authorization=Bearer tok")
         self.assertTrue(res["telemetry"])
         self.assertIsNone(res["launcher"])  # default profile: no extra command
-        client = json.loads((self.data / "clients" / "personal.json").read_text())
+        client = json.loads((self.data / "clients" / "personal.json").read_text(encoding="utf-8"))
         self.assertEqual(client, {"url": "http://127.0.0.1:8787", "token": "tok", "account": "personal"})
 
         connect.unwire(account="personal", data_dir=self.data)
@@ -86,7 +86,7 @@ class ConnectTest(unittest.TestCase):
         self.assertTrue((self.home / ".claude-work" / "settings.json").exists())
         launcher = Path(res["launcher"]["path"])
         self.assertEqual(launcher.stem if connect.IS_WIN else launcher.name, "claude-work")
-        self.assertIn("CLAUDE_CONFIG_DIR=", launcher.read_text())
+        self.assertIn("CLAUDE_CONFIG_DIR=", launcher.read_text(encoding="utf-8"))
         if not connect.IS_WIN:
             self.assertTrue(os.access(launcher, os.X_OK))
         connect.unwire(account="work", data_dir=self.data)
@@ -99,7 +99,7 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(len(res["moved"]), 2)
         self.assertEqual(self.settings(".claude-b")["env"]["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"],
                          "http://127.0.0.1:8899/v1/logs")
-        self.assertEqual(json.loads((self.data / "clients" / "b.json").read_text())["url"],
+        self.assertEqual(json.loads((self.data / "clients" / "b.json").read_text(encoding="utf-8"))["url"],
                          "http://127.0.0.1:8899")
 
     def test_bad_inputs(self):

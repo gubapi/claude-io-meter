@@ -150,7 +150,7 @@ class AdminTest(unittest.TestCase):
     def test_wire_on_this_computer(self):
         body = self.add("work", wire_local=True, launcher=True)
         self.assertIsNone(body.get("wire_error"), body.get("wire_error"))
-        settings = json.loads((self.home / ".claude-work" / "settings.json").read_text())
+        settings = json.loads((self.home / ".claude-work" / "settings.json").read_text(encoding="utf-8"))
         self.assertIn("statusline.py", settings["statusLine"]["command"])
         self.assertIn("claude-work", Path(body["wired"]["launcher"]["path"]).name)
         _, admin = self.call("GET", "/api/admin/accounts")
@@ -158,7 +158,7 @@ class AdminTest(unittest.TestCase):
         # revoke + disconnect undoes the wiring
         self.call("DELETE", "/api/admin/accounts/work?disconnect=1")
         self.assertNotIn("statusLine",
-                         json.loads((self.home / ".claude-work" / "settings.json").read_text()))
+                         json.loads((self.home / ".claude-work" / "settings.json").read_text(encoding="utf-8")))
 
     def test_wiring_outside_home_is_refused(self):
         body = self.add("x", wire_local=True, config_dir="/etc/claude")
