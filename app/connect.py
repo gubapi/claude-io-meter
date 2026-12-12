@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""
+Connect a Claude Code profile to a claude-io-meter server, or disconnect it.
+
+This one file holds all the profile wiring. The dashboard's "Add account" button
+calls it, so do the Windows installer and the one-line connect commands for other
+computers. Stdlib only.
+
+    connect.py wire   --server URL --token TOKEN [--account NAME] [--config-dir DIR]
+                      [--no-telemetry] [--no-launcher]
+    connect.py unwire (--config-dir DIR | --account NAME | --all)
+    connect.py move   --from URL --to URL        # server moved to another port/host
+    connect.py list
+
+What "wire" changes in <config-dir>/settings.json (backed up first, once, as
+settings.json.before-io-meter):
+  statusLine   -> this folder's statusline.py, reading data/clients/<account>.json
+  env          -> OpenTelemetry log export to <server>/v1/logs, unless the profile
+                  already exports telemetry elsewhere (left alone, with a warning)
+Plus, for a named account in a non-default config folder, a `claude-<account>`
+command that starts Claude Code with that profile.
+
+Everything it changes is recorded in data/profiles.json, so "unwire" can put the
+previous status line and env values back. The Windows uninstaller reads the
+same file.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import stat
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+IS_WIN = os.name == "nt"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+OTEL_CONFLICT_KEYS = ("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_ENDPOINT",
+                      "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+
+
+class ConnectError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# locations
+# ---------------------------------------------------------------------------
+def default_data_dir() -> Path:
+    # inside an install (…/claude-io-meter/app/connect.py) data sits next to app/
+    if HERE.name == "app":
+        return HERE.parent / "data"
+    if IS_WIN:
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / "claude-io-meter" / "data"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "claude-io-meter" / "data"
+
+
+def default_config_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+
+
+def expand(p) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(str(p)))).resolve()
+
+
+def bin_dir(data_dir: Path) -> Path:
+    if IS_WIN:
+        return data_dir.parent / "bin"
+    return Path.home() / ".local" / "bin"
+
+
+def safe_key(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name or "default")
+
+
+# ---------------------------------------------------------------------------
+# json helpers
+# ---------------------------------------------------------------------------
+def read_json(path: Path, default=None):
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return default
+    if not raw.strip():
+        return default
+    return json.loads(raw)
+
+
+def write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_profiles(data_dir: Path) -> list:
+    data = read_json(data_dir / "profiles.json", [])
+    if isinstance(data, dict):  # PowerShell writes a lone object for a 1-item list
+        data = [data]
+    return [p for p in data if isinstance(p, dict)]
+
+
+def save_profiles(data_dir: Path, profiles: list) -> None:
+    write_json(data_dir / "profiles.json", profiles)
+
+
+def same_dir(a, b) -> bool:
+    try:
+        return os.path.normcase(str(expand(a))) == os.path.normcase(str(expand(b)))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# status line command
+# ---------------------------------------------------------------------------
+def console_python(exe: str) -> str:
+    """The status line needs stdout: swap pythonw.exe for python.exe."""
+    p = Path(exe)
+    if p.name.lower() == "pythonw.exe" and (p.parent / "python.exe").exists():
+        return str(p.parent / "python.exe")
+    return exe
+
+
+def _win_short(path: str) -> str:
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+        return buf.value if 0 < n < len(buf) else path
+    except Exception:
+        return path
+
+
+def status_command(python: str, statusline: Path, client: Path) -> tuple[str, list]:
+    """Build the statusLine command. Returns (command, warnings)."""
+    warnings = []
+    if IS_WIN:
+        # Claude Code runs this through Git Bash or PowerShell; both take an
+        # unquoted first word, so give the exe a path without spaces if we can.
+        exe = python.replace("\\", "/")
+        if " " in exe:
+            short = _win_short(python).replace("\\", "/")
+            if " " not in short:
+                exe = short
+            else:
+                exe = f'"{exe}"'
+                warnings.append("python path has spaces and 8.3 names are off; "
+                                "the status line will need Git Bash")
+        sl = str(statusline).replace("\\", "/")
+        cl = str(client).replace("\\", "/")
+        return f'{exe} "{sl}" --config "{cl}"', warnings
+    return f"{shlex.quote(python)} {shlex.quote(str(statusline))} --config {shlex.quote(str(client))}", warnings
+
+
+def is_ours(cmd) -> bool:
+    """True for a statusLine command this tool wrote."""
+    if not isinstance(cmd, str) or "statusline.py" not in cmd:
+        return False
+    c = cmd.replace("\\", "/").lower()
+    return "claude-io-meter" in c or ("--config" in c and "/clients/" in c)
+
+
+# ---------------------------------------------------------------------------
+# launcher: claude-<account>
+# ---------------------------------------------------------------------------
+def _win_path_entries():
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                        winreg.KEY_READ | winreg.KEY_WRITE) as k:
+        try:
+            value, kind = winreg.QueryValueEx(k, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+    return value, kind
+
+
+def _win_set_path(value, kind):
+    import ctypes
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_WRITE) as k:
+        winreg.SetValueEx(k, "Path", 0, kind, value)
+    res = ctypes.c_ulong()
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000,
+                                             ctypes.byref(res))
+
+
+def ensure_on_path(d: Path) -> bool:
+    """Make sure d is on the user's PATH. Returns True if it already was."""
+    if IS_WIN:
+        value, kind = _win_path_entries()
+        parts = [p for p in value.split(";") if p]
+        if any(os.path.normcase(p.rstrip("\\")) == os.path.normcase(str(d)) for p in parts):
+            return True
+        _win_set_path(";".join(parts + [str(d)]), kind)
+        return False
+    return str(d) in os.environ.get("PATH", "").split(os.pathsep)
+
+
+def remove_from_path(d: Path) -> None:
+    if not IS_WIN:
+        return
+    try:
+        value, kind = _win_path_entries()
+        parts = [p for p in value.split(";") if p]
+        keep = [p for p in parts if os.path.normcase(p.rstrip("\\")) != os.path.normcase(str(d))]
+        if keep != parts:
+            _win_set_path(";".join(keep), kind)
+    except Exception:
+        pass
+
+
+def write_launcher(name: str, config_dir: Path, data_dir: Path) -> tuple[Path, bool]:
+    d = bin_dir(data_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    if IS_WIN:
+        path = d / f"claude-{name}.cmd"
+        path.write_text(f'@echo off\r\nset "CLAUDE_CONFIG_DIR={config_dir}"\r\nclaude %*\r\n',
+                        encoding="utf-8")
+    else:
+        path = d / f"claude-{name}"
+        path.write_text(f'#!/bin/sh\n# created by claude-io-meter\n'
+                        f'CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} exec claude "$@"\n',
+                        encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    on_path = ensure_on_path(d)
+    return path, on_path
+
+
+# ---------------------------------------------------------------------------
+# wire / unwire
+# ---------------------------------------------------------------------------
+def wire(server: str, token: str, account: str | None = None, config_dir=None,
+         data_dir=None, python: str | None = None, statusline=None,
+         telemetry: bool = True, launcher: bool | None = None) -> dict:
+    server = server.rstrip("/")
+    if account and not NAME_RE.match(account):
+        raise ConnectError("account names use letters, digits, '.', '_' or '-' (max 40)")
+    data_dir = expand(data_dir) if data_dir else default_data_dir()
+    config_dir = expand(config_dir) if config_dir else expand(default_config_dir())
+    python = console_python(python or sys.executable)
+    statusline = expand(statusline) if statusline else HERE / "statusline.py"
+    if not statusline.exists():
+        raise ConnectError(f"status line script not found: {statusline}")
+    if config_dir.exists() and not config_dir.is_dir():
+        raise ConnectError(f"{config_dir} is a file, not a folder")
+    config_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = config_dir / "settings.json"
+
+    try:
+        settings = read_json(settings_path, {})
+    except ValueError as e:
+        raise ConnectError(f"{settings_path} isn't valid JSON ({e}); fix it and try again")
+    if not isinstance(settings, dict):
+        raise ConnectError(f"{settings_path} doesn't hold a JSON object")
+    backup = settings_path.with_name("settings.json.before-io-meter")
+    if settings_path.exists() and not backup.exists():
+        backup.write_bytes(settings_path.read_bytes())
+
+    profiles = load_profiles(data_dir)
+    prev = next((p for p in profiles if same_dir(p.get("claudeDir", ""), config_dir)), None)
+    record = {
+        "claudeDir": str(config_dir), "settingsPath": str(settings_path), "account": account,
+        "client": None, "envSet": {}, "envPrevious": {}, "statusLineCommand": None,
+        "previousStatusLine": None, "hadEnv": False, "launcher": None,
+        "server": server, "wiredAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if prev:
+        record["previousStatusLine"] = prev.get("previousStatusLine")
+        record["envPrevious"] = prev.get("envPrevious") or {}
+        record["hadEnv"] = bool(prev.get("hadEnv"))
+    warnings = []
+
+    # client config the status line reads
+    client = data_dir / "clients" / f"{safe_key(account)}.json"
+    write_json(client, {"url": server, "token": token, **({"account": account} if account else {})})
+    record["client"] = str(client)
+
+    # status line
+    cmd, w = status_command(python, statusline, client)
+    warnings += w
+    current = settings.get("statusLine")
+    if current and not is_ours((current or {}).get("command")) and not prev:
+        record["previousStatusLine"] = current
+        warnings.append("replaced an existing status line (it comes back on disconnect)")
+    settings["statusLine"] = {"type": "command", "command": cmd}
+    record["statusLineCommand"] = cmd
+
+    # telemetry
+    env = settings.get("env")
+    if not prev:
+        record["hadEnv"] = isinstance(env, dict)
+    if not isinstance(env, dict):
+        env = {}
+        settings["env"] = env
+    telemetry_on = False
+    if telemetry:
+        prev_set = (prev or {}).get("envSet") or {}
+        conflict = []
+        for k in OTEL_CONFLICT_KEYS:
+            v = env.get(k)
+            if not v or prev_set.get(k) == v:
+                continue
+            if k == "OTEL_LOGS_EXPORTER" and v == "otlp" and not env.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
+                continue
+            conflict.append(k)
+        if conflict:
+            warnings.append("this profile already exports telemetry elsewhere ("
+                            + ", ".join(conflict) + "); left it alone, so only the "
+                            "status line feeds the meter")
+        else:
+            want = {
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/json",
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": f"{server}/v1/logs",
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS": f"Authorization=Bearer {token}",
+                "OTEL_LOGS_EXPORT_INTERVAL": "5000",
+            }
+            for k, v in want.items():
+                old = env.get(k)
+                if old is not None and old != v and prev_set.get(k) != old \
+                        and k not in record["envPrevious"]:
+                    record["envPrevious"][k] = old
+                env[k] = v
+                record["envSet"][k] = v
+            telemetry_on = True
+    if not env and not record["hadEnv"]:
+        settings.pop("env", None)
+
+    write_json(settings_path, settings)
+
+    # launcher
+    launch = None
+    if launcher is None:
+        launcher = bool(account) and not same_dir(config_dir, Path.home() / ".claude")
+    if launcher and account:
+        path, on_path = write_launcher(account, config_dir, data_dir)
+        record["launcher"] = str(path)
+        launch = {"command": path.stem if IS_WIN else path.name, "path": str(path),
+                  "on_path": on_path}
+        if not on_path and not IS_WIN:  # on Windows a new terminal picks up the PATH change
+            warnings.append(f"add {path.parent} to your PATH to use {path.name}")
+    elif prev and prev.get("launcher") and (not launcher):
+        _remove_launcher(prev["launcher"], data_dir)
+
+    profiles = [p for p in profiles if not same_dir(p.get("claudeDir", ""), config_dir)] + [record]
+    save_profiles(data_dir, profiles)
+    return {"ok": True, "account": account, "configDir": str(config_dir),
+            "settingsPath": str(settings_path), "telemetry": telemetry_on,
+            "launcher": launch, "warnings": warnings}
+
+
+def _remove_launcher(path, data_dir: Path) -> None:
+    try:
+        p = Path(path)
+        p.unlink(missing_ok=True)
+        d = p.parent
+        if IS_WIN and d == bin_dir(data_dir) and d.exists() and not any(d.iterdir()):
+            d.rmdir()
+            remove_from_path(d)
+    except Exception:
+        pass
+
+
+def unwire_record(rec: dict, data_dir: Path) -> list:
+    """Undo one profile. Returns notes."""
+    notes = []
+    path = Path(rec.get("settingsPath") or "")
+    if path.is_file():
+        try:
+            settings = read_json(path, {})
+            changed = False
+            sl = settings.get("statusLine")
+            cmd = sl.get("command") if isinstance(sl, dict) else None
+            if cmd and (cmd == rec.get("statusLineCommand") or is_ours(cmd)):
+                if rec.get("previousStatusLine"):
+                    settings["statusLine"] = rec["previousStatusLine"]
+                else:
+                    settings.pop("statusLine", None)
+                changed = True
+            env = settings.get("env")
+            if isinstance(env, dict):
+                prev = rec.get("envPrevious") or {}
+                for k, v in (rec.get("envSet") or {}).items():
+                    if env.get(k) == v:
+                        if k in prev:
+                            env[k] = prev[k]
+                        else:
+                            env.pop(k)
+                        changed = True
+                if not env and not rec.get("hadEnv"):
+                    settings.pop("env", None)
+            if changed:
+                write_json(path, settings)
+                notes.append(f"cleaned {path}")
+        except ValueError:
+            notes.append(f"skipped {path} (not valid JSON)")
+    if rec.get("launcher"):
+        _remove_launcher(rec["launcher"], data_dir)
+    if rec.get("client"):
+        Path(rec["client"]).unlink(missing_ok=True)
+    return notes
+
+
+def unwire(config_dir=None, account=None, all_profiles=False, data_dir=None) -> dict:
+    data_dir = expand(data_dir) if data_dir else default_data_dir()
+    profiles = load_profiles(data_dir)
+    if all_profiles:
+        hit = profiles
+    elif account:
+        hit = [p for p in profiles if p.get("account") == account]
+    else:
+        target = expand(config_dir) if config_dir else expand(default_config_dir())
+        hit = [p for p in profiles if same_dir(p.get("claudeDir", ""), target)]
+    notes = []
+    for rec in hit:
+        notes += unwire_record(rec, data_dir)
+    save_profiles(data_dir, [p for p in profiles if p not in hit])
+    if all_profiles and IS_WIN:
+        remove_from_path(bin_dir(data_dir))
+    return {"ok": True, "removed": [p.get("claudeDir") for p in hit], "notes": notes}
+
+
+def move(old: str, new: str, data_dir=None) -> dict:
+    """Point every profile that used `old` server URL at `new`."""
+    old, new = old.rstrip("/"), new.rstrip("/")
+    data_dir = expand(data_dir) if data_dir else default_data_dir()
+    profiles = load_profiles(data_dir)
+    moved = []
+    for rec in profiles:
+        if (rec.get("server") or "").rstrip("/") not in (old, ""):
+            continue
+        client = Path(rec.get("client") or "")
+        c = read_json(client, None) if client.name else None
+        if not c or c.get("url", "").rstrip("/") != old:
+            continue
+        c["url"] = new
+        write_json(client, c)
+        path = Path(rec.get("settingsPath") or "")
+        try:
+            settings = read_json(path, {})
+            env = settings.get("env") or {}
+            if env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") == f"{old}/v1/logs":
+                env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = f"{new}/v1/logs"
+                rec.setdefault("envSet", {})["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = f"{new}/v1/logs"
+                write_json(path, settings)
+        except (OSError, ValueError):
+            pass
+        rec["server"] = new
+        moved.append(rec.get("claudeDir"))
+    save_profiles(data_dir, profiles)
+    return {"ok": True, "moved": moved}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+def main(argv=None):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description="Connect a Claude Code profile to claude-io-meter")
+    ap.add_argument("--data-dir")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    w = sub.add_parser("wire")
+    w.add_argument("--server", required=True)
+    w.add_argument("--token", required=True)
+    w.add_argument("--account")
+    w.add_argument("--config-dir")
+    w.add_argument("--python")
+    w.add_argument("--no-telemetry", action="store_true")
+    g = w.add_mutually_exclusive_group()
+    g.add_argument("--launcher", dest="launcher", action="store_true", default=None)
+    g.add_argument("--no-launcher", dest="launcher", action="store_false")
+
+    u = sub.add_parser("unwire")
+    x = u.add_mutually_exclusive_group()
+    x.add_argument("--config-dir")
+    x.add_argument("--account")
+    x.add_argument("--all", action="store_true")
+
+    m = sub.add_parser("move")
+    m.add_argument("--from", dest="old", required=True)
+    m.add_argument("--to", dest="new", required=True)
+
+    sub.add_parser("list")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.cmd == "wire":
+            res = wire(args.server, args.token, args.account, args.config_dir, args.data_dir,
+                       args.python, telemetry=not args.no_telemetry, launcher=args.launcher)
+        elif args.cmd == "unwire":
+            res = unwire(args.config_dir, args.account, args.all, args.data_dir)
+        elif args.cmd == "move":
+            res = move(args.old, args.new, args.data_dir)
+        else:
+            dd = expand(args.data_dir) if args.data_dir else default_data_dir()
+            res = {"ok": True, "profiles": load_profiles(dd)}
+    except ConnectError as e:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(e)}))
+        else:
+            print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "wire":
+        who = f" as '{res['account']}'" if res["account"] else ""
+        print(f"Connected {res['configDir']}{who}.")
+        print("  status line: on")
+        print(f"  per-request token counts: {'on' if res['telemetry'] else 'off'}")
+        if res["launcher"]:
+            fresh = "open a new terminal, then " if not res["launcher"]["on_path"] else ""
+            print(f"  start it with: {fresh}{res['launcher']['command']}   (first time: /login with that account)")
+        for wmsg in res["warnings"]:
+            print(f"  note: {wmsg}")
+        print("Start a new Claude Code session to see the meter.")
+    elif args.cmd == "unwire":
+        print("Disconnected: " + (", ".join(res["removed"]) or "nothing to do"))
+    elif args.cmd == "move":
+        print("Moved: " + (", ".join(res["moved"]) or "nothing to do"))
+    else:
+        for p in res["profiles"]:
+            print(f"{p.get('account') or '(default)':<16} {p.get('claudeDir')}  -> {p.get('server')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

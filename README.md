@@ -43,8 +43,11 @@ stores everything in a local SQLite file, and installs on Windows with one line.
   [work] Opus │ ctx 34% │ 5h 23% ↻2h10m │ 7d 41% ↻3d11h │ last ↑1.2k+48.0kc ↓850
   ```
 - **Context window fill** for each live session.
+- **Add accounts from the dashboard**: works immediately, no restart. On the same
+  computer one click sets up the Claude Code profile and a `claude-<name>` command.
+  Another computer gets a one-line command to paste.
 - **Several accounts on one server**: personal and work profiles, or teammates. Each
-  account can get its own token, and that token can only see its own data.
+  account gets its own key, and that key can only see its own data.
 - **Self-hosted and private**: SQLite on your own machine. No prompts, code or file
   paths are ever stored.
 - **No dependencies**: Python standard library only. On Windows, the installer
@@ -59,7 +62,8 @@ irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/instal
 ```
 
 Then start a new Claude Code session. The meter shows up in the status line, and the
-dashboard is in the Start menu as **Claude IO Meter**.
+dashboard is in the Start menu as **Claude IO Meter**. To add more accounts, use the
+dashboard's **Accounts** button ([see below](#multiple-accounts)).
 
 <details>
 <summary><b>What the installer does</b></summary>
@@ -73,6 +77,7 @@ Everything stays inside your user profile:
 | Starts at sign-in | `HKCU\...\Run\ClaudeIoMeter` (shows under Task Manager → Startup apps) |
 | Claude Code wiring | `statusLine` and OpenTelemetry `env` in `~\.claude\settings.json`. The original is backed up as `settings.json.before-io-meter` |
 | Dashboard shortcut | Start menu → *Claude IO Meter* |
+| `claude-<account>` commands (if you add accounts) | `...\claude-io-meter\bin`, added to your user PATH |
 | Uninstall entry | Settings → Apps → Installed apps |
 
 If Claude Code already sends telemetry somewhere else (a company collector, say), the
@@ -98,21 +103,24 @@ Or invoke the script as a script block to use normal parameters:
 
 | Parameter | Env variable | Default | |
 |---|---|---|---|
-| `-Account` | `IOMETER_ACCOUNT` | none | label this Claude Code profile (gets its own token) |
+| `-Account` | `IOMETER_ACCOUNT` | none | name this Claude Code profile's account (gets its own key) |
 | `-ClaudeConfigDir` | `IOMETER_CLAUDE_DIR` | `$env:CLAUDE_CONFIG_DIR` or `~\.claude` | which Claude Code profile to wire |
 | `-Port` | `IOMETER_PORT` | `8787` | local port |
 | `-Ref` | `IOMETER_REF` | `main` | branch or tag to install |
 | `-NoTelemetryConfig` | `IOMETER_NO_TELEMETRY=1` | off | status line only |
 | `-SkipClaudeConfig` | `IOMETER_SKIP_CLAUDE=1` | off | don't touch Claude Code settings at all |
+| `-NoLauncher` | `IOMETER_NO_LAUNCHER=1` | off | don't create a `claude-<account>` command |
 | `-SourceDir` | `IOMETER_SOURCE` | none | install from a local checkout |
+| `-ServerUrl`, `-Token` | `IOMETER_SERVER`, `IOMETER_CONNECT_TOKEN` | none | connect mode: set up this computer against an existing server (the dashboard writes this command for you) |
 </details>
 
 ## Uninstall
 
 Go to **Settings → Apps → Installed apps → Claude I/O Meter → Uninstall**.
 
-The uninstaller stops the server, removes the autostart entry and the shortcut, and
-takes its settings back out of every Claude Code profile it wired. Your previous
+The uninstaller stops the server, removes the autostart entry, the shortcut and any
+`claude-<account>` commands, and takes its settings back out of every Claude Code
+profile it set up. Your previous
 status line and any env values it replaced are restored. It asks whether to keep your
 usage history for a future reinstall.
 
@@ -124,43 +132,68 @@ Scripted removal:
 
 ## Multiple accounts
 
-Claude Code keeps each login in its own config folder, chosen with `CLAUDE_CONFIG_DIR`.
-Wire each profile once, giving each one a label:
+Open the dashboard and click **Accounts**.
 
-```powershell
-# your default profile (~\.claude)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1))) -Account personal
+<img src="docs/accounts-panel.png" alt="Accounts panel: add an account, list of accounts, sign-ins waiting for a name" width="560">
 
-# a second profile, e.g. one you launch with  $env:CLAUDE_CONFIG_DIR="$HOME\.claude-work"; claude
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1))) -Account work -ClaudeConfigDir "$HOME\.claude-work"
-```
+**Add an account.** Type a name such as `work` and click **Add account**. It works at
+once, with no restart.
 
-Each labelled profile gets its own token. The server files everything from that token
-under that account, whatever the data itself claims. The dashboard then shows:
+- **On this computer**, leave *Set it up on this computer too* checked. The server
+  creates a Claude Code profile in `~/.claude-work`, connects it to the meter, and adds
+  a `claude-work` command. Open a new terminal, run `claude-work`, type `/login` the
+  first time and sign in with that account. Your other profile is untouched.
+- **On another computer**, copy the one-line command the dashboard shows and run it
+  there. It installs only the status line (plus a private Python on Windows) and
+  connects that computer's Claude Code profile. The link works for 15 minutes, and
+  **Set up another computer** makes a fresh one.
 
-- an account picker, plus per-account limit meters on the overview
-- a *By account* table, with session rows tagged by account
+<img src="docs/accounts-added.png" alt="Account added: ready on this computer, plus commands for other computers" width="560">
 
-**How data gets assigned to an account** (first match wins):
+**Name a sign-in.** Before you add any accounts, Claude Code's telemetry still says
+who is signed in (an email address or account ID). These sign-ins show up under
+*Sign-ins seen in your data*. Give one a name and its history moves under that name.
 
-1. the account bound to the token that sent it
+**Remove an account.** Its key stops working right away, and its history stays on the
+dashboard. If it was set up on this computer, you can undo that profile's settings too.
+
+<details>
+<summary><b>How data is assigned to an account</b></summary>
+
+First match wins:
+
+1. the account bound to the key that sent it
 2. an explicit label: `--account` / `IOMETER_ACCOUNT` on the status line, or
    `OTEL_RESOURCE_ATTRIBUTES=iometer.account=<name>` for telemetry
-3. the identity Claude Code puts on its telemetry (`user.email`, `user.account_uuid`),
-   which you can rename through `aliases`
+3. the sign-in Claude Code puts on its telemetry (`user.email`, `user.account_uuid`),
+   renamed if you've named it
 4. whatever is already known for that session
 5. `default`
 
 If a label shows up after a session already has data, that session's history moves
-under the label.
+under the label. Keys and names live in `accounts.json`; the server re-reads the file
+whenever it changes, so editing it by hand works too
+([example](examples/accounts.example.json)).
+</details>
 
-**Sharing a server with other people:** give each person an account token from
-[`examples/accounts.example.json`](examples/accounts.example.json). A token bound to an
-account can only send data to that account and only read that account. The admin token
-sees everything. The server re-reads the file when it changes.
+<details>
+<summary><b>Without the dashboard</b></summary>
+
+```bash
+# any OS, from a checkout: connect a profile to a server with an account key
+python3 app/connect.py wire --server http://127.0.0.1:8787 --token <key> --account work --config-dir ~/.claude-work
+python3 app/connect.py list
+python3 app/connect.py unwire --account work
+```
+
+On Windows the installer takes `-Account work -ClaudeConfigDir "$HOME\.claude-work"`.
+</details>
 
 > **Note:** Team, Enterprise and API seats don't report 5-hour or 7-day limits to the
 > status line, so their limit meters stay empty. Their token counts work normally.
+
+> **Fair use:** tracking several accounts you're entitled to use is fine. Using several
+> accounts to get around usage limits is not allowed by Anthropic's usage policy.
 
 ## macOS, Linux and Docker
 
@@ -170,8 +203,17 @@ python3 app/server.py                # http://127.0.0.1:8787
 python3 tools/fake_feed.py --multi   # optional: demo data
 ```
 
-Then merge [`examples/settings.example.json`](examples/settings.example.json) into
-`~/.claude/settings.json` and point the `statusLine` command at `app/statusline.py`.
+Then connect your Claude Code profile:
+
+```bash
+python3 app/connect.py wire --server http://127.0.0.1:8787 --token <key>
+```
+
+Leave out `--token` if the server has no keys yet. Or add an account in the dashboard
+and run the one-line command it gives you; that works on any computer that can reach
+the server. To do it by hand, merge
+[`examples/settings.example.json`](examples/settings.example.json) into
+`~/.claude/settings.json` instead.
 
 Docker, for a NAS or home server:
 
@@ -247,10 +289,20 @@ variables. If the server is down, the status line still draws.
 | `POST /ingest/statusline` | status line snapshot |
 | `GET /api/summary?hours=24&tz=-300&account=work` | totals, time series, per-model, per-session and per-account rollups, plus limits. `tz` is the viewer's UTC offset in minutes |
 | `GET /api/sessions/<id>` | requests in one session |
-| `GET /healthz` | liveness |
+| `GET /healthz` | liveness and version |
+| `GET /api/admin/accounts` | accounts, keys (last 4 characters), sign-ins without a name, profiles on this computer |
+| `POST /api/admin/accounts` `{name, wire_local?, config_dir?, launcher?}` | add an account; returns its key and connect commands |
+| `POST /api/admin/accounts/<name>/link` | fresh connect commands for another computer |
+| `POST /api/admin/aliases` `{identity, name}` | name a sign-in and move its history |
+| `DELETE /api/admin/accounts/<name>?disconnect=1` | revoke its key (and undo the profile on this computer) |
+| `GET /connect/<code>.ps1` · `.sh` | the one-line setup scripts (no auth needed, expire after 15 minutes) |
+| `GET /dist/<file>` | `statusline.py`, `connect.py`, installer scripts, for connect mode |
 
-Once any token exists, the ingest endpoints and everything under `/api` need
-`Authorization: Bearer <token>`. The dashboard page itself and `/healthz` are always open.
+Once any key exists, the ingest endpoints and everything under `/api` need
+`Authorization: Bearer <key>`. `/api/admin` needs the admin key and accepts JSON from
+the same origin only. Adding the first account to an open server creates an admin key,
+and the dashboard picks it up automatically. Setting up a profile on this computer
+only works for requests coming from this computer.
 
 ## Troubleshooting
 
@@ -264,7 +316,13 @@ Max. They update while Claude Code is running. Add `"refreshInterval": 60` to
 `statusLine` if you want samples while it sits idle.
 
 **"Unauthorized" on the dashboard.** Open it through the Start menu shortcut, or add
-`#token=<admin token>`. On Windows, the token is in `data\accounts.json`.
+`#token=<admin key>`. The key is in `accounts.json` (on Windows, under `data\`).
+
+**`claude-work` isn't found.** Open a *new* terminal, because PATH changes only reach
+new ones. On macOS/Linux, make sure `~/.local/bin` is on your PATH.
+
+**The connect command says the link expired.** Click **Set up another computer** next
+to the account for a fresh one.
 
 **Port in use.** Re-run the installer with `-Port 8899`. It moves the server and points
 every profile it has wired at the new port.
@@ -281,10 +339,10 @@ python3 tools/fake_feed.py --multi          # two simulated accounts
 ```
 
 ```
-app/        server.py · statusline.py · dashboard.html · VERSION
+app/        server.py · statusline.py · connect.py · dashboard.html · VERSION
 install/    install.ps1 · uninstall.ps1   (Windows, per-user)
 tools/      fake_feed.py                  (simulated Claude Code data)
-tests/      test_server.py
+tests/      test_server.py · test_admin.py · test_connect.py
 examples/   settings.example.json · accounts.example.json
 ```
 

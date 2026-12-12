@@ -66,6 +66,49 @@
   .mini .bar { margin:0; height:6px; }
   .mini span:last-child { text-align:right; }
   .stack > .card + .card { margin-top:12px; }
+  .btn { background:var(--mantle); color:var(--text); border:1px solid var(--s0); border-radius:8px;
+         padding:6px 12px; font:inherit; cursor:pointer; }
+  .btn:hover { border-color:var(--s1); }
+  .btn.primary { background:var(--blue); color:var(--crust); border-color:var(--blue); font-weight:600; }
+  .btn.primary:hover { filter:brightness(1.07); }
+  .btn.danger { color:var(--red); }
+  .btn.small { padding:3px 9px; font-size:12px; }
+  .btn:disabled { opacity:.55; cursor:default; }
+  .overlay { position:fixed; inset:0; background:rgba(17,17,27,.72); display:flex; align-items:flex-start;
+             justify-content:center; padding:6vh 14px 14px; z-index:10; overflow:auto; }
+  .overlay[hidden] { display:none; }
+  .modal { width:100%; max-width:660px; padding:20px 22px; box-shadow:0 20px 60px rgba(0,0,0,.45); }
+  .m-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+  .m-head h3 { margin:0; font-size:16px; }
+  .x { background:none; border:0; color:var(--sub); font-size:22px; cursor:pointer; line-height:1; }
+  .sect { border-top:1px solid var(--s0); padding-top:14px; margin-top:16px; }
+  .sect h4 { margin:0 0 10px; font-size:12px; color:var(--sub); text-transform:uppercase; letter-spacing:.6px; font-weight:600; }
+  .field { display:block; margin-bottom:10px; }
+  .field span { display:block; font-size:12px; color:var(--sub); margin-bottom:4px; }
+  .field input[type=text] { width:100%; background:var(--base); color:var(--text); border:1px solid var(--s0);
+                            border-radius:8px; padding:8px 10px; font:inherit; }
+  .field input[type=text]:focus { outline:none; border-color:var(--lav); }
+  .opts { margin:4px 0 12px 22px; }
+  .row-actions { display:flex; gap:6px; justify-content:flex-end; flex-wrap:wrap; }
+  .m-row { display:flex; flex-wrap:wrap; gap:8px 12px; justify-content:space-between; align-items:center;
+           padding:9px 2px; border-bottom:1px solid var(--s0); }
+  .m-row .name { max-width:none; }
+  .m-row .name small { display:block; color:var(--o0); font-size:12px; }
+  .nowrap { white-space:nowrap; }
+  .badge { font-size:11px; color:var(--green); border:1px solid #a6e3a155; border-radius:99px; padding:1px 7px; margin-left:6px; }
+  .ok-line { color:var(--green); font-weight:600; font-size:15px; margin-bottom:8px; }
+  .warn { color:var(--yellow); font-size:13px; margin:6px 0; }
+  .tabs { display:inline-flex; margin:8px 0; }
+  pre.cmd { background:var(--crust); border:1px solid var(--s0); border-radius:8px; padding:10px 12px; margin:0;
+            white-space:pre-wrap; word-break:break-all; font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .cmdrow { display:flex; gap:8px; align-items:stretch; }
+  .cmdrow pre { flex:1; }
+  code { font:12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--base);
+         padding:1px 5px; border-radius:4px; }
+  details summary { cursor:pointer; color:var(--sub); font-size:13px; margin-top:12px; }
+  .inline-form { display:flex; gap:6px; }
+  .inline-form input { width:120px; background:var(--base); color:var(--text); border:1px solid var(--s0);
+                       border-radius:6px; padding:3px 7px; font:inherit; font-size:12px; }
   .err { background:#3b1f2b; border-color:var(--red); color:var(--red); margin-bottom:12px; display:none; }
 </style>
 </head>
@@ -75,6 +118,7 @@
     <h1>Claude I/O meter <span>· Claude Code</span></h1>
     <div class="spacer"></div>
     <select id="acct" style="display:none" aria-label="Account"></select>
+    <button class="btn" id="acctBtn" style="display:none">Accounts</button>
     <div class="seg" id="range">
       <button data-h="24" class="on">24h</button><button data-h="168">7d</button><button data-h="720">30d</button>
     </div>
@@ -129,6 +173,12 @@
   </p>
 </div>
 <div class="tip" id="tip"></div>
+<div class="overlay" id="overlay" hidden>
+  <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <div class="m-head"><h3 id="mTitle">Accounts</h3><button class="x" id="mClose" aria-label="Close">&times;</button></div>
+    <div id="mBody"></div>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -139,8 +189,8 @@
     { key: "cache_read_tokens",     label: "Cache read",  color: "var(--teal)",  cache: true  },
   ];
   const hashParams = new URLSearchParams(location.hash.slice(1));
-  const token = hashParams.get("token") || "";
-  const headers = token ? { Authorization: "Bearer " + token } : {};
+  let token = hashParams.get("token") || "";
+  let headers = token ? { Authorization: "Bearer " + token } : {};
   const $ = (id) => document.getElementById(id);
   let hours = 24, data = null, selected = null;
   let account = hashParams.get("account") || "";   // "" = all accounts
@@ -220,6 +270,7 @@
   function render() {
     const t = data.totals, L = data.limits || {};
     accountUI();
+    $("acctBtn").style.display = data.admin && !data.scoped ? "" : "none";
     const perAccount = multi() && !account;
     $("limits1").style.display = perAccount ? "none" : "";
     $("limitsN").style.display = perAccount ? "" : "none";
@@ -402,6 +453,180 @@
       if (data) sessions();
       if (scroll) $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) { $("err").textContent = e.message; $("err").style.display = "block"; }
+  }
+
+  // ---------------------------------------------------------------- account manager
+  async function send(method, path, body) {
+    const r = await fetch(path, { method, cache: "no-store",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return j;
+  }
+  const modal = { open() { $("overlay").hidden = false; }, close() { $("overlay").hidden = true; load(); } };
+  $("mClose").addEventListener("click", modal.close);
+  $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) modal.close(); });
+  addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("overlay").hidden) modal.close(); });
+  $("acctBtn").addEventListener("click", () => { modal.open(); showAccounts(); });
+
+  function adoptAdminToken(t) {
+    token = t; headers = { Authorization: "Bearer " + t };
+    const hp = new URLSearchParams(location.hash.slice(1)); hp.set("token", t);
+    history.replaceState(null, "", "#" + hp.toString());
+  }
+
+  function copyBtn(text) {
+    const b = document.createElement("button");
+    b.className = "btn small"; b.textContent = "Copy";
+    b.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(text); }
+      catch { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta);
+              ta.select(); document.execCommand("copy"); ta.remove(); }
+      b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1500);
+    });
+    return b;
+  }
+
+  function cmdBlock(el, text) {
+    el.innerHTML = `<div class="cmdrow"><pre class="cmd"></pre></div>`;
+    el.querySelector("pre").textContent = text;
+    el.querySelector(".cmdrow").appendChild(copyBtn(text));
+  }
+
+  async function showAccounts(flash) {
+    $("mTitle").textContent = "Accounts";
+    $("mBody").innerHTML = `<div class="muted">Loading…</div>`;
+    let info;
+    try { info = await send("GET", "/api/admin/accounts"); }
+    catch (e) { $("mBody").innerHTML = `<div class="warn">${esc(e.message)}</div>`; return; }
+    const L = info.local, here = new Set(L.profiles.map(p => p.account));
+    const slash = L.windows ? "\\" : "/";
+    $("mBody").innerHTML = `
+      ${flash ? `<div class="ok-line">${esc(flash)}</div>` : ""}
+      <form id="addForm" autocomplete="off">
+        <label class="field"><span>New account name</span>
+          <input type="text" id="fName" placeholder="e.g. work" maxlength="40" required
+                 pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,39}" title="letters, digits, . _ -"></label>
+        ${L.can_wire ? `
+          <label class="chk"><input type="checkbox" id="fLocal" checked> Set it up on this computer too</label>
+          <div class="opts" id="localOpts">
+            <label class="field"><span>Claude Code profile folder</span>
+              <input type="text" id="fDir" placeholder="~${slash}.claude-work"></label>
+            <label class="chk"><input type="checkbox" id="fLauncher" checked>
+              <span>Create a <code id="fCmd" class="nowrap">claude-work</code> command that starts Claude Code with this profile</span></label>
+          </div>` : `<p class="muted" style="margin:0 0 10px">You'll get a one-line command to run on the computer that uses this account.</p>`}
+        <button class="btn primary" id="fGo">Add account</button>
+        <span class="muted" id="fErr" style="margin-left:10px;color:var(--red)"></span>
+      </form>
+      <div class="sect"><h4>Accounts</h4>
+        ${info.accounts.length ? info.accounts.map(a => `
+          <div class="m-row"><div class="name">${esc(a.account)}${here.has(a.account) ? `<span class="badge">this computer</span>` : ""}
+              <small>${a.has_key ? `key ${esc(a.hint)}` : "no key of its own yet"} · ${a.last_seen ? "seen " + ago(a.last_seen) : "no data yet"}</small></div>
+            <div class="row-actions">${a.has_key ? `
+              <button class="btn small" data-link="${esc(a.account)}">Set up another computer</button>
+              <button class="btn small danger" data-del="${esc(a.account)}">Remove</button>` : `
+              <button class="btn small" data-claim="${esc(a.account)}">Give it a key</button>`}</div></div>`).join("")
+          : `<div class="muted">No accounts yet. Until you add one, data is filed under the identity Claude Code reports, or "default".</div>`}
+      </div>
+      ${info.unlinked.length ? `<div class="sect"><h4>Sign-ins seen in your data</h4>
+        ${info.unlinked.map(u => `
+          <div class="m-row"><div class="name">${esc(u.identity)}<small>${u.last_seen ? "seen " + ago(u.last_seen) : ""}</small></div>
+            <form class="inline-form" data-alias="${esc(u.identity)}">
+              <input type="text" placeholder="give it a name" maxlength="40" required pattern="[A-Za-z0-9][A-Za-z0-9._\\-]{0,39}">
+              <button class="btn small">Name it</button></form></div>`).join("")}
+        <p class="muted">Claude Code reports these sign-ins on its own. Naming one moves its history under that name.</p></div>` : ""}`;
+
+    const name = $("fName");
+    const sync = () => {
+      const n = name.value.trim() || "work";
+      if ($("fDir")) $("fDir").placeholder = `~${slash}.claude-${n}`;
+      if ($("fCmd")) $("fCmd").textContent = `claude-${n}`;
+    };
+    name.addEventListener("input", sync);
+    if ($("fLocal")) $("fLocal").addEventListener("change", () =>
+      $("localOpts").style.display = $("fLocal").checked ? "" : "none");
+    name.focus();
+
+    $("addForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("fGo").disabled = true; $("fErr").textContent = "";
+      const n = name.value.trim();
+      const body = { name: n };
+      if ($("fLocal") && $("fLocal").checked) {
+        body.wire_local = true;
+        body.config_dir = $("fDir").value.trim() || `~/.claude-${n}`;
+        body.launcher = $("fLauncher").checked;
+      }
+      try {
+        const res = await send("POST", "/api/admin/accounts", body);
+        if (res.admin_token) adoptAdminToken(res.admin_token);
+        showResult(res, true);
+      } catch (err) { $("fErr").textContent = err.message; $("fGo").disabled = false; }
+    });
+
+    $("mBody").querySelectorAll("[data-claim]").forEach(b => b.addEventListener("click", () => {
+      name.value = b.dataset.claim; sync(); name.focus();
+      $("addForm").scrollIntoView({ behavior: "smooth", block: "start" });
+    }));
+    $("mBody").querySelectorAll("[data-link]").forEach(b => b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { showResult(await send("POST", `/api/admin/accounts/${encodeURIComponent(b.dataset.link)}/link`, {}), false); }
+      catch (err) { b.disabled = false; alert(err.message); }
+    }));
+    $("mBody").querySelectorAll("[data-del]").forEach(b => b.addEventListener("click", async () => {
+      const a = b.dataset.del;
+      if (!confirm(`Remove "${a}"?\n\nIts key stops working right away. Its history stays on the dashboard.`)) return;
+      const undo = here.has(a) && confirm(`Also remove the meter from "${a}"'s Claude Code profile on this computer?`);
+      try { await send("DELETE", `/api/admin/accounts/${encodeURIComponent(a)}${undo ? "?disconnect=1" : ""}`); showAccounts(`Removed ${a}.`); }
+      catch (err) { alert(err.message); }
+    }));
+    $("mBody").querySelectorAll("form[data-alias]").forEach(f => f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const n = f.querySelector("input").value.trim();
+      try { await send("POST", "/api/admin/aliases", { identity: f.dataset.alias, name: n });
+            showAccounts(`${f.dataset.alias} is now "${n}".`); }
+      catch (err) { alert(err.message); }
+    }));
+  }
+
+  function showResult(res, isNew) {
+    const a = res.account, W = res.wired;
+    $("mTitle").textContent = isNew ? `"${a}" added` : `Set up "${a}" on another computer`;
+    const mins = Math.round((res.link.expires - Date.now() / 1000) / 60);
+    const otherOs = navigator.userAgent.includes("Windows") ? "windows" : "unix";
+    $("mBody").innerHTML = `
+      ${isNew && res.admin_token ? `<div class="warn">This dashboard now needs a key. It's saved in this page's address; bookmark it (or use the Start menu shortcut).</div>` : ""}
+      ${W ? `<div class="ok-line">Ready on this computer.</div>
+        <p style="margin:0 0 6px">${W.launcher
+            ? `Open a <b>new</b> terminal and run <code>${esc(W.launcher.command)}</code>. The first time, type <code>/login</code> and sign in with the ${esc(a)} account.`
+            : `Start Claude Code with this profile (<code>${esc(W.configDir)}</code>). The first time, type <code>/login</code> and sign in with the ${esc(a)} account.`}</p>
+        ${W.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join("")}` : ""}
+      ${res.wire_error ? `<div class="warn">Couldn't set it up on this computer: ${esc(res.wire_error)}</div>` : ""}
+      <div class="${W || res.wire_error ? "sect" : ""}">
+        <h4>${W ? "Using it on another computer too?" : "Run this on the computer that uses this account"}</h4>
+        <div class="seg tabs" id="osTabs"><button data-os="windows">Windows (PowerShell)</button><button data-os="unix">macOS / Linux</button></div>
+        <div id="cmdBox"></div>
+        <p class="muted">The command works for ${mins} minutes, and you can make a new one anytime. It installs only what that computer needs and sets up its Claude Code profile.</p>
+        <details><summary>Set it up by hand instead</summary>
+          <p class="muted">Add this to the profile's <code>settings.json</code> under <code>"env"</code>:</p>
+          <div id="manEnv"></div>
+          <p class="muted">Status line: point it at <code>statusline.py --account ${esc(a)}</code> with <code>IOMETER_URL</code> and <code>IOMETER_TOKEN</code> set. The account key:</p>
+          <div id="manTok"></div>
+        </details>
+      </div>
+      <div style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn" id="rBack">Back to accounts</button><button class="btn primary" id="rDone">Done</button></div>`;
+    const pick = (os) => {
+      $("osTabs").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.os === os));
+      cmdBlock($("cmdBox"), res.link[os]);
+    };
+    $("osTabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) pick(b.dataset.os); });
+    pick(otherOs);
+    cmdBlock($("manEnv"), JSON.stringify(res.manual.env, null, 2));
+    cmdBlock($("manTok"), res.manual.token);
+    $("rBack").addEventListener("click", () => showAccounts());
+    $("rDone").addEventListener("click", modal.close);
   }
 
   $("range").addEventListener("click", (e) => {

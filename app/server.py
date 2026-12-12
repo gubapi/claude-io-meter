@@ -39,6 +39,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import secrets
+import shlex
 import sqlite3
 import sys
 import threading
@@ -53,7 +56,21 @@ try:
     VERSION = (HERE / "VERSION").read_text().strip()
 except OSError:
     VERSION = "dev"
+sys.path.insert(0, str(HERE))
+try:
+    import connect  # profile wiring, shared with the installers
+except Exception:  # pragma: no cover - server still runs without it
+    connect = None
+
 MAX_BODY = 5 * 1024 * 1024
+DIST_FILES = {
+    "statusline.py": [HERE / "statusline.py"],
+    "connect.py": [HERE / "connect.py"],
+    "VERSION": [HERE / "VERSION"],
+    "install.ps1": [HERE.parent / "install" / "install.ps1", HERE.parent / "install.ps1"],
+    "uninstall.ps1": [HERE.parent / "install" / "uninstall.ps1", HERE.parent / "uninstall.ps1"],
+}
+INSTALLER_URL = "https://raw.githubusercontent.com/gubapi/claude-io-meter/main/install/install.ps1"
 LIMIT_SAMPLE_EVERY = 60  # seconds between unchanged rate-limit samples
 DEFAULT_ACCOUNT = "default"
 ACCT = f"COALESCE(account,'{DEFAULT_ACCOUNT}')"
@@ -146,6 +163,10 @@ def _get(d, *path):
     return d
 
 
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def _clean(s, n=120):
     s = str(s).strip() if s is not None else ""
     return s[:n] or None
@@ -154,6 +175,22 @@ def _clean(s, n=120):
 # --------------------------------------------------------------------------
 # auth and account mapping
 # --------------------------------------------------------------------------
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+RESERVED = {DEFAULT_ACCOUNT, "all", "admin"}
+
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def looks_like_identity(name: str) -> bool:
+    """Emails and account UUIDs come from telemetry; people pick plain names."""
+    return "@" in name or bool(UUID_RE.match(name)) or not NAME_RE.match(name)
+
+
+def new_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
 class Auth:
     """
     Tokens:
@@ -161,17 +198,31 @@ class Auth:
       accounts.json "tokens"     per-token {"account": "work"} or {"admin": true}
 
     With no tokens at all the server is open (fine on 127.0.0.1).
-    accounts.json is re-read whenever its modification time changes.
+    accounts.json is re-read whenever it changes on disk, and the dashboard's
+    account manager writes it through this class, so changes apply at once.
     """
 
     def __init__(self, admin_token: str, path: Path):
         self.admin_token = admin_token
         self.path = path
         self.mtime = None
+        self.raw: dict = {"tokens": {}, "aliases": {}}
         self.tokens: dict[str, dict] = {}
         self.aliases: dict[str, str] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._reload()
+
+    # ---- file <-> memory ------------------------------------------------
+    def _derive(self):
+        tokens = {}
+        if self.admin_token:
+            tokens[self.admin_token] = {"admin": True, "account": None}
+        for tok, spec in (self.raw.get("tokens") or {}).items():
+            spec = spec if isinstance(spec, dict) else {}
+            tokens[str(tok)] = {"admin": bool(spec.get("admin")),
+                                "account": _clean(spec.get("account"))}
+        self.tokens = tokens
+        self.aliases = {str(k).lower(): str(v) for k, v in (self.raw.get("aliases") or {}).items()}
 
     def _reload(self):
         with self._lock:
@@ -179,24 +230,30 @@ class Auth:
                 mtime = self.path.stat().st_mtime
             except OSError:
                 mtime = None
-            if mtime == self.mtime and self.mtime is not None:
+            if mtime == self.mtime and (self.mtime is not None or self.tokens or not self.admin_token):
                 return
-            tokens, aliases = {}, {}
-            if self.admin_token:
-                tokens[self.admin_token] = {"admin": True, "account": None}
+            raw = {"tokens": {}, "aliases": {}}
             if mtime is not None:
                 try:
-                    data = json.loads(self.path.read_text(encoding="utf-8"))
-                    for tok, spec in (data.get("tokens") or {}).items():
-                        spec = spec or {}
-                        tokens[str(tok)] = {"admin": bool(spec.get("admin")),
-                                            "account": _clean(spec.get("account"))}
-                    aliases = {str(k).lower(): str(v)
-                               for k, v in (data.get("aliases") or {}).items()}
-                except (OSError, ValueError, AttributeError) as e:
+                    data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
+                    if isinstance(data, dict):
+                        raw["tokens"] = dict(data.get("tokens") or {})
+                        raw["aliases"] = dict(data.get("aliases") or {})
+                except (OSError, ValueError) as e:
                     sys.stderr.write(f"warning: could not read {self.path}: {e}\n")
-            self.tokens, self.aliases, self.mtime = tokens, aliases, mtime
+                    return  # keep the last good copy rather than locking everyone out
+            self.raw, self.mtime = raw, mtime
+            self._derive()
 
+    def _save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.raw, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+        self.mtime = self.path.stat().st_mtime
+        self._derive()
+
+    # ---- checks ---------------------------------------------------------
     @property
     def open(self) -> bool:
         return not self.tokens
@@ -235,6 +292,91 @@ class Auth:
             if v:
                 return v, False
         return None, False
+
+    # ---- account management (dashboard) ---------------------------------
+    def account_tokens(self) -> list[dict]:
+        self._reload()
+        out = []
+        for tok, spec in (self.raw.get("tokens") or {}).items():
+            if isinstance(spec, dict) and spec.get("account"):
+                out.append({"account": spec["account"], "hint": "…" + tok[-4:],
+                            "created": spec.get("created")})
+        return sorted(out, key=lambda a: a["account"].lower())
+
+    def admin_count(self) -> int:
+        return sum(1 for t in self.tokens.values() if t["admin"])
+
+    def token_for(self, account: str):
+        self._reload()
+        for tok, spec in (self.raw.get("tokens") or {}).items():
+            if isinstance(spec, dict) and spec.get("account") == account:
+                return tok
+        return None
+
+    def create_account(self, account: str) -> tuple:
+        """New token bound to account. Returns (token, admin_token_if_created)."""
+        with self._lock:
+            self._reload()
+            if self.token_for(account):
+                raise HTTPError(409, f"'{account}' already exists")
+            admin = None
+            if self.open:  # first token would lock the dashboard out: give it one too
+                admin = new_token()
+                self.raw["tokens"][admin] = {"admin": True, "note": "dashboard",
+                                             "created": _now_iso()}
+            tok = new_token()
+            self.raw["tokens"][tok] = {"account": account, "created": _now_iso()}
+            self._save()
+            return tok, admin
+
+    def revoke(self, account: str) -> int:
+        with self._lock:
+            self._reload()
+            doomed = [t for t, s in (self.raw.get("tokens") or {}).items()
+                      if isinstance(s, dict) and s.get("account") == account]
+            for t in doomed:
+                del self.raw["tokens"][t]
+            if doomed:
+                self._save()
+            return len(doomed)
+
+    def set_alias(self, identity: str, account: str) -> None:
+        with self._lock:
+            self._reload()
+            aliases = self.raw.setdefault("aliases", {})
+            for k in [k for k in aliases if k.lower() == identity.lower()]:
+                del aliases[k]
+            aliases[identity] = account
+            self._save()
+
+
+class Links:
+    """Short-lived connect links: /connect/<code>.ps1 and .sh carry an account token."""
+
+    TTL = 15 * 60
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._links: dict[str, dict] = {}
+
+    def create(self, **info) -> dict:
+        code = secrets.token_urlsafe(18)
+        with self._lock:
+            now = time.time()
+            self._links = {k: v for k, v in self._links.items() if v["expires"] > now}
+            self._links[code] = {**info, "expires": now + self.TTL}
+        return {"code": code, "expires": now + self.TTL}
+
+    def get(self, code: str):
+        with self._lock:
+            v = self._links.get(code)
+            if v and v["expires"] > time.time():
+                return v
+            return None
+
+    def drop_account(self, account: str) -> None:
+        with self._lock:
+            self._links = {k: v for k, v in self._links.items() if v.get("account") != account}
 
 
 # --------------------------------------------------------------------------
@@ -441,6 +583,24 @@ class Store:
                            VALUES (?,?,?,?,?,?,?)""", (now, *vals, acct, sid))
                     self._last_limit[key] = (vals, now)
             self.db.commit()
+
+    def retag(self, old: str, new: str) -> None:
+        """Move everything filed under `old` (an identity) to account `new`."""
+        with self.lock:
+            for table in ("requests", "sessions", "limits"):
+                self.db.execute(f"UPDATE {table} SET account = ? WHERE LOWER(account) = LOWER(?)",
+                                (new, old))
+            self.db.commit()
+        self._last_limit.clear()
+
+    def last_seen(self) -> dict:
+        rows = self._q(
+            f"""SELECT account, MAX(t) AS t FROM (
+                    SELECT {ACCT} AS account, MAX(ts) AS t FROM requests GROUP BY 1
+                    UNION ALL SELECT COALESCE(account,'{DEFAULT_ACCOUNT}'), MAX(last_seen) FROM sessions GROUP BY 1
+                    UNION ALL SELECT {ACCT}, MAX(ts) FROM limits GROUP BY 1)
+                GROUP BY account""")
+        return {r["account"]: r["t"] for r in rows}
 
     def prune(self, days: int) -> None:
         cutoff = time.time() - days * 86400
@@ -676,6 +836,87 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch(self._post)
 
+    def do_DELETE(self):
+        self._dispatch(self._delete)
+
+    # -- helpers for the account manager --------------------------------
+    def _is_local(self) -> bool:
+        ip = self.client_address[0]
+        return ip in ("127.0.0.1", "::1") or ip.startswith("::ffff:127.")
+
+    def _base_url(self) -> str:
+        """The URL this request reached us at, for links the user will run."""
+        host = self.headers.get("Host") or ""
+        if not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,255}", host):
+            h, port = self.server.server_address[:2]
+            host = f"127.0.0.1:{port}" if h in ("0.0.0.0", "::", "") else f"{h}:{port}"
+        proto = "https" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else "http"
+        return f"{proto}://{host}"
+
+    def _local_url(self) -> str:
+        """How a Claude Code profile on this same machine reaches the server."""
+        h, port = self.server.server_address[:2]
+        if h in ("0.0.0.0", "::", "", "::1", "127.0.0.1"):
+            h = "127.0.0.1"
+        return f"http://{h}:{port}"
+
+    def _admin(self):
+        p = self._principal()
+        if not p["admin"]:
+            raise HTTPError(403, "this needs the admin token")
+        return p
+
+    def _guard_browser_write(self):
+        """Admin writes must be same-origin JSON: blocks cross-site form posts."""
+        if "application/json" not in self.headers.get("Content-Type", ""):
+            raise HTTPError(415, "send JSON")
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+            raise HTTPError(403, "cross-origin request refused")
+
+    def _link_payload(self, account, token, config_dir=None, launcher=None) -> dict:
+        link = self.server.links.create(account=account, token=token, base=self._base_url(),
+                                        config_dir=config_dir or None, launcher=launcher)
+        base = self._base_url()
+        return {
+            "expires": link["expires"],
+            "windows": f"irm {base}/connect/{link['code']}.ps1 | iex",
+            "unix": f"curl -fsSL {base}/connect/{link['code']}.sh | sh",
+        }
+
+    def _manual_payload(self, account, token) -> dict:
+        base = self._base_url()
+        return {
+            "token": token,
+            "env": {
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/json",
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": f"{base}/v1/logs",
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS": f"Authorization=Bearer {token}",
+            },
+            "statusline": f"python3 /path/to/statusline.py --url {base} --account {account}",
+            "statusline_env": {"IOMETER_TOKEN": token},
+        }
+
+    def _wire_local(self, account, token, config_dir, launcher):
+        if not self._is_local():
+            raise HTTPError(403, "set up on this computer only works from the computer running the server")
+        if connect is None:
+            raise HTTPError(501, "connect.py is missing next to server.py")
+        target = connect.expand(config_dir or f"~/.claude-{account}")
+        home = Path.home().resolve()
+        if target != home and home not in target.parents:
+            raise HTTPError(400, f"the Claude Code folder must be inside {home}")
+        try:
+            return connect.wire(self._local_url(), token, account=account, config_dir=target,
+                                data_dir=self.server.data_dir,
+                                python=connect.console_python(sys.executable),
+                                launcher=launcher)
+        except connect.ConnectError as e:
+            raise HTTPError(400, str(e))
+
+    # -- routes -----------------------------------------------------------
     def _get(self):
         url = urlparse(self.path)
         path, qs = url.path.rstrip("/") or "/", parse_qs(url.query)
@@ -683,7 +924,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (HERE / "dashboard.html").read_bytes(), "text/html; charset=utf-8")
             return
         if path == "/healthz":
-            self._json(200, {"ok": True})
+            self._json(200, {"ok": True, "version": VERSION})
+            return
+        if path.startswith("/dist/"):
+            name = path[len("/dist/"):]
+            for f in DIST_FILES.get(name, []):
+                if f.is_file():
+                    self._send(200, f.read_bytes(), "text/plain; charset=utf-8")
+                    return
+            raise HTTPError(404, "not found")
+        if path.startswith("/connect/"):
+            self._connect_script(path[len("/connect/"):])
             return
         if not path.startswith("/api/"):
             raise HTTPError(404, "not found")
@@ -696,6 +947,7 @@ class Handler(BaseHTTPRequestHandler):
             account = visible or _clean(qs.get("account", [""])[0])
             body = store.summary(hours, tz, account=account, visible=visible)
             body["scoped"] = bool(visible)
+            body["admin"] = bool(p["admin"])
             self._json(200, body)
         elif path.startswith("/api/sessions/"):
             sid = unquote(path[len("/api/sessions/"):])
@@ -703,11 +955,81 @@ class Handler(BaseHTTPRequestHandler):
             if d is None:
                 raise HTTPError(404, "not found")
             self._json(200, d)
+        elif path == "/api/admin/accounts":
+            self._admin()
+            auth = self.server.auth
+            seen = store.last_seen()
+            # named accounts: those with a key, alias targets, and plain labels seen in data;
+            # identities (emails, account UUIDs) still waiting for a name are listed apart
+            accounts = {a["account"]: {**a, "has_key": True} for a in auth.account_tokens()}
+            for name in list(auth.raw.get("aliases", {}).values()) + list(seen):
+                if name == DEFAULT_ACCOUNT or name in accounts or looks_like_identity(name):
+                    continue
+                accounts[name] = {"account": name, "hint": None, "created": None, "has_key": False}
+            for a in accounts.values():
+                a["last_seen"] = seen.get(a["account"])
+            tokens = sorted(accounts.values(), key=lambda a: (not a["has_key"], a["account"].lower()))
+            unlinked = sorted((a for a in seen if looks_like_identity(a)), key=lambda a: -(seen[a] or 0))
+            profiles = []
+            if connect is not None and self._is_local():
+                try:
+                    profiles = [{"account": r.get("account"), "claudeDir": r.get("claudeDir"),
+                                 "launcher": r.get("launcher")}
+                                for r in connect.load_profiles(self.server.data_dir)]
+                except Exception:
+                    profiles = []
+            self._json(200, {
+                "accounts": tokens,
+                "unlinked": [{"identity": a, "last_seen": seen[a]} for a in unlinked],
+                "open": auth.open,
+                "local": {"can_wire": connect is not None and self._is_local(),
+                          "home": str(Path.home()), "windows": os.name == "nt",
+                          "profiles": profiles},
+            })
         else:
             raise HTTPError(404, "not found")
 
+    def _connect_script(self, name):
+        code, _, ext = name.rpartition(".")
+        info = self.server.links.get(code) if ext in ("ps1", "sh") else None
+        if not info:
+            self._send(410, b"echo 'This connect link has expired. Make a new one in the dashboard (Accounts).'\n",
+                       "text/plain; charset=utf-8")
+            return
+        base, tok, acct = info["base"], info["token"], info["account"]
+        cfg, launcher = info.get("config_dir"), info.get("launcher")
+        if ext == "ps1":
+            q = lambda s: "'" + str(s).replace("'", "''") + "'"
+            extra = (f" -ClaudeConfigDir {q(cfg)}" if cfg else "") + (" -NoLauncher" if launcher is False else "")
+            body = (
+                f"# claude-io-meter: connect this computer as {q(acct)}\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                f"$u = {q(base)}\n"
+                "try { $s = Invoke-RestMethod -UseBasicParsing \"$u/dist/install.ps1\" }\n"
+                f"catch {{ $s = Invoke-RestMethod -UseBasicParsing {q(INSTALLER_URL)} }}\n"
+                f"& ([scriptblock]::Create($s)) -ServerUrl $u -Token {q(tok)} -Account {q(acct)}{extra}\n"
+            )
+        else:
+            q = shlex.quote
+            extra = (f" --config-dir {q(cfg)}" if cfg else "") + (" --no-launcher" if launcher is False else "")
+            body = (
+                "#!/bin/sh\n"
+                f"# claude-io-meter: connect this computer as {q(acct)}\n"
+                "set -eu\n"
+                f"U={q(base)}\n"
+                "command -v python3 >/dev/null 2>&1 || { echo 'claude-io-meter needs python3; install it and run this again.'; exit 1; }\n"
+                'D="${XDG_DATA_HOME:-$HOME/.local/share}/claude-io-meter/app"\n'
+                'mkdir -p "$D"\n'
+                'for f in statusline.py connect.py VERSION; do curl -fsSL "$U/dist/$f" -o "$D/$f"; done\n'
+                f'python3 "$D/connect.py" wire --server "$U" --token {q(tok)} --account {q(acct)}{extra}\n'
+            )
+        self._send(200, body.encode(), "text/plain; charset=utf-8")
+
     def _post(self):
         path = urlparse(self.path).path.rstrip("/")
+        if path.startswith("/api/admin/"):
+            self._admin_post(path)
+            return
         if path not in ("/v1/logs", "/v1/metrics", "/ingest/statusline"):
             raise HTTPError(404, "not found")
         p = self._principal()
@@ -729,6 +1051,77 @@ class Handler(BaseHTTPRequestHandler):
             store.add_statusline(data, acct, strong)
             self._json(200, {"ok": True})
 
+    def _admin_post(self, path):
+        self._admin()
+        self._guard_browser_write()
+        data = self._read_json()
+        auth = self.server.auth
+        parts = path.split("/")  # ['', 'api', 'admin', 'accounts', name?, action?]
+
+        if path == "/api/admin/accounts":
+            name = (data.get("name") or "").strip()
+            if not NAME_RE.match(name) or name.lower() in RESERVED:
+                raise HTTPError(400, "use 1-40 letters, digits, '.', '_' or '-' (and not 'default')")
+            token, admin_token = auth.create_account(name)
+            body = {"account": name, "admin_token": admin_token,
+                    "link": self._link_payload(name, token, data.get("remote_config_dir"),
+                                               data.get("launcher")),
+                    "manual": self._manual_payload(name, token), "wired": None}
+            if data.get("wire_local"):
+                try:
+                    body["wired"] = self._wire_local(name, token, data.get("config_dir"),
+                                                     data.get("launcher"))
+                except HTTPError as e:
+                    body["wire_error"] = e.msg
+            self._json(201, body)
+            return
+
+        if len(parts) == 6 and parts[3] == "accounts" and parts[5] in ("link", "wire"):
+            name = unquote(parts[4])
+            token = auth.token_for(name)
+            if not token:
+                raise HTTPError(404, f"no account '{name}'")
+            if parts[5] == "link":
+                self._json(200, {"account": name,
+                                 "link": self._link_payload(name, token, data.get("remote_config_dir"),
+                                                            data.get("launcher")),
+                                 "manual": self._manual_payload(name, token)})
+            else:
+                self._json(200, {"account": name,
+                                 "wired": self._wire_local(name, token, data.get("config_dir"),
+                                                           data.get("launcher"))})
+            return
+
+        if path == "/api/admin/aliases":
+            identity = _clean(data.get("identity"), 200)
+            name = (data.get("name") or "").strip()
+            if not identity or not NAME_RE.match(name) or name.lower() in RESERVED:
+                raise HTTPError(400, "need an identity and a valid account name")
+            auth.set_alias(identity, name)
+            self.server.store.retag(identity, name)
+            self._json(200, {"ok": True, "identity": identity, "account": name})
+            return
+        raise HTTPError(404, "not found")
+
+    def _delete(self):
+        url = urlparse(self.path)
+        parts = url.path.rstrip("/").split("/")
+        if len(parts) != 5 or parts[:4] != ["", "api", "admin", "accounts"]:
+            raise HTTPError(404, "not found")
+        self._admin()
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+            raise HTTPError(403, "cross-origin request refused")
+        name = unquote(parts[4])
+        removed = self.server.auth.revoke(name)
+        self.server.links.drop_account(name)
+        if not removed:
+            raise HTTPError(404, f"no account '{name}'")
+        disconnected = None
+        if parse_qs(url.query).get("disconnect", ["0"])[0] == "1" and connect and self._is_local():
+            disconnected = connect.unwire(account=name, data_dir=self.server.data_dir)["removed"]
+        self._json(200, {"ok": True, "revoked": removed, "disconnected": disconnected})
+
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -738,10 +1131,13 @@ class Server(ThreadingHTTPServer):
             return  # clients closing keep-alive connections is normal
         super().handle_error(request, client_address)
 
-    def __init__(self, addr, store: Store, auth: Auth, verbose: bool):
+    def __init__(self, addr, store: Store, auth: Auth, verbose: bool, data_dir=None):
         super().__init__(addr, Handler)
         self.store, self.auth, self.verbose = store, auth, verbose
-
+        self.links = Links()
+        # where profile wiring keeps its records (shared with the installers)
+        self.data_dir = Path(data_dir) if data_dir else (
+            connect.default_data_dir() if connect else HERE.parent / "data")
 
 def main():
     ap = argparse.ArgumentParser(description="Self-hosted token I/O meter for Claude Code")
@@ -753,6 +1149,8 @@ def main():
                     help="optional JSON file with per-account tokens and aliases")
     ap.add_argument("--retention-days", type=int,
                     default=int(os.environ.get("IOMETER_RETENTION_DAYS", "90")))
+    ap.add_argument("--data-dir", default=os.environ.get("IOMETER_DATA_DIR"),
+                    help="where Claude Code profile wiring is recorded (default: next to app/)")
     ap.add_argument("--log", default=os.environ.get("IOMETER_LOG"),
                     help="append output to this file (rotated at 5 MB)")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -784,7 +1182,7 @@ def main():
 
     threading.Thread(target=pruner, daemon=True).start()
 
-    srv = Server((args.host, args.port), store, auth, args.verbose)
+    srv = Server((args.host, args.port), store, auth, args.verbose, args.data_dir)
     print(time.strftime("%Y-%m-%d %H:%M:%S"), end="  ")
     n_scoped = sum(1 for t in auth.tokens.values() if not t["admin"])
     print(f"claude-io-meter on http://{args.host}:{args.port}  db={args.db}  "

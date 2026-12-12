@@ -1,6 +1,7 @@
 FROM python:3.13-slim
 WORKDIR /app
 COPY app/ ./
+COPY install/ /install/
 RUN mkdir /data && chown nobody:nogroup /data
 ENV IOMETER_DB=/data/iometer.db \
     IOMETER_ACCOUNTS=/data/accounts.json \

@@ -80,6 +80,16 @@ Remove-ItemProperty -Path $RunKey -Name 'ClaudeIoMeter' -ErrorAction SilentlyCon
 Say "    removed autostart" 'DarkGray'
 
 # ---------------------------------------------------------------- Claude Code profiles
+# connect.py knows exactly what it changed (settings, launchers, PATH); let it undo that first
+$py = Join-Path $Root 'python\python.exe'
+$connectPy = Join-Path $AppDir 'connect.py'
+if ((Test-Path -LiteralPath $py) -and (Test-Path -LiteralPath $connectPy)) {
+    $out = & $py $connectPy --data-dir $DataDir unwire --all 2>&1
+    if ($LASTEXITCODE -eq 0) { Say "    disconnected Claude Code profiles" 'DarkGray' }
+    else { Say "    ! $out" 'Yellow' }
+}
+
+# fallback for anything left (e.g. Python already gone)
 $profiles = @()
 $loaded = $null
 try { $loaded = Read-JsonFile (Join-Path $DataDir 'profiles.json') } catch { }
@@ -130,6 +140,17 @@ foreach ($pr in $profiles) {
         Say "    ! couldn't update $path : $($_.Exception.Message)" 'Yellow'
     }
 }
+
+# claude-<account> launchers live in $Root\bin; take that folder off the user PATH
+$binDir = Join-Path $Root 'bin'
+try {
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($userPath -and ($userPath -split ';' | Where-Object { $_.TrimEnd('\') -eq $binDir })) {
+        $keep = $userPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $binDir }
+        [Environment]::SetEnvironmentVariable('Path', ($keep -join ';'), 'User')
+        Say "    removed the claude-<account> commands from PATH" 'DarkGray'
+    }
+} catch { }
 
 # ---------------------------------------------------------------- shortcut, Apps entry, files
 Remove-Item -LiteralPath $Shortcut -Force -ErrorAction SilentlyContinue
