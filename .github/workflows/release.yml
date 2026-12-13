@@ -22,7 +22,7 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - id: v
         run: |
           v="$(tr -d '[:space:]' < app/VERSION)"
@@ -57,7 +57,7 @@ jobs:
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Release notes from CHANGELOG.md
         run: |
           awk -v tag="$TAG" '
