@@ -163,7 +163,9 @@ class Updater:
         if self.busy and time.time() - pending.get("at", 0) <= 600:
             return  # still running
         self.busy = False
-        if self.version == pending.get("version"):
+        if self.version == pending.get("version") or (
+                parse_version(self.version) and not is_newer("v" + str(pending.get("version")), self.version)):
+            # landed, or a newer version was installed some other way (e.g. the install line)
             self._save(pending=None, failed=None,
                        last_result={"ok": True, "tag": pending.get("tag"), "version": self.version,
                                     "at": time.time()})

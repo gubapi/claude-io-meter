@@ -271,6 +271,14 @@ class UpdaterTest(unittest.TestCase):
         self.assertIn("Port 8787 is already in use.", st["last_result"]["error"])
         self.assertTrue((self.root / "app.previous").is_dir())
 
+    def test_stuck_update_superseded_by_a_manual_install(self):
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "update-state.json").write_text(json.dumps(
+            {"pending": {"tag": "v0.3.9", "version": "0.3.9", "at": time.time() - 3600}}))
+        st = self.make().status()   # installed: 0.4.0, newer than the stuck 0.3.9
+        self.assertIsNone(st["pending"])
+        self.assertTrue(st["last_result"]["ok"])
+
     def test_log_tail(self):
         f = Path(self.tmp.name) / "x.log"
         f.write_bytes("a\r\n\r\nb\r\nc\r\n".encode("utf-16"))
