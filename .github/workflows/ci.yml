@@ -100,6 +100,23 @@ jobs:
         shell: powershell
         run: |
           trap { Write-Host "::error title=upgrade::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          # make the profile look wired by v0.5 (no mod), as an update from there finds it
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $settingsPath = Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json'
+          $old = @'
+          import json, sys, pathlib
+          s = pathlib.Path(sys.argv[1]); d = json.loads(s.read_text(encoding="utf-8"))
+          d.pop("extraKnownMarketplaces", None); d.pop("enabledPlugins", None)
+          s.write_text(json.dumps(d), encoding="utf-8")
+          p = pathlib.Path(sys.argv[2]); recs = json.loads(p.read_text(encoding="utf-8"))
+          for r in (recs if isinstance(recs, list) else [recs]): r.pop("mod", None)
+          p.write_text(json.dumps(recs), encoding="utf-8")
+          '@
+          $oldPy = Join-Path $env:RUNNER_TEMP 'as-v05.py'
+          Set-Content -Path $oldPy -Value ($old -replace '(?m)^\s+', '') -Encoding ASCII
+          & (Join-Path $root 'python\python.exe') $oldPy $settingsPath (Join-Path $root 'data\profiles.json')
+          if ($LASTEXITCODE -ne 0) { throw 'could not prepare the v0.5-style profile' }
+          Remove-Item (Join-Path $root 'data\profiles-refreshed') -ErrorAction SilentlyContinue
           $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
           & .\install\install.ps1 -SourceDir $PWD -Update
           if ($global:IoMeterInstallFailed) { throw "update: $global:IoMeterInstallError" }
@@ -108,6 +125,13 @@ jobs:
           if ($after.started -eq $before) { throw 'server was not restarted' }
           $s = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
           if ($s.statusLine.command -notlike '*statusline.py*') { throw 'update lost the status line' }
+          # the restarted server adds the mod to profiles wired before it existed
+          for ($i = 0; $i -lt 30 -and $s.enabledPlugins.'io-meter@claude-io-meter' -ne $true; $i++) {
+            Start-Sleep 1
+            $s = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
+          }
+          if ($s.enabledPlugins.'io-meter@claude-io-meter' -ne $true) { throw 'the update did not turn the mod on for an older profile' }
+          'the update turned the mod on'
 
       - name: Tray, settings, backups, port change and rollback
         shell: powershell

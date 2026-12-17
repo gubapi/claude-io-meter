@@ -243,7 +243,8 @@ already reports there.
 - **How it's installed**: the mod lives in the app folder (`app/mod`). Setup lists that
   folder in the profile's `settings.json` (`extraKnownMarketplaces` and
   `enabledPlugins`), and if the `claude` command is installed, it also runs
-  `claude plugin install io-meter@claude-io-meter`. Without the command (a desktop-only
+  `claude plugin install io-meter@claude-io-meter`. After an update, the server adds the
+  mod once to profiles connected before it existed. Without the command (a desktop-only
   setup), Claude Code picks the mod up by itself once a session has started, so it's on
   from the session after that. Claude Code loads it straight from the app folder, so it
   updates with the app.
@@ -400,7 +401,7 @@ Download a release and run the server:
 
 ```bash
 mkdir claude-io-meter && cd claude-io-meter
-curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.6.0.tar.gz | tar xz --strip-components=1
+curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.6.1.tar.gz | tar xz --strip-components=1
 python3 app/server.py                # http://127.0.0.1:8787
 python3 tools/fake_feed.py --multi   # optional: demo data
 ```

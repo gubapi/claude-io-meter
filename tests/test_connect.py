@@ -229,6 +229,28 @@ class ConnectTest(unittest.TestCase):
         connect.unwire(all_profiles=True, data_dir=self.data)
         self.assertNotIn("enabledPlugins", self.settings(".claude-old"))
 
+    def test_server_refreshes_profiles_once_per_version(self):
+        import server
+        self.wire(account="old", config_dir=self.home / ".claude-old")
+        profiles = connect.load_profiles(self.data)
+        profiles[0].pop("mod")
+        connect.save_profiles(self.data, profiles)
+        s = self.settings(".claude-old")
+        s.pop("extraKnownMarketplaces")
+        s.pop("enabledPlugins")
+        (self.home / ".claude-old" / "settings.json").write_text(json.dumps(s))
+        logs = []
+        self.assertEqual(server.refresh_profiles(self.data, "0.6.1", logs.append),
+                         [str((self.home / ".claude-old").resolve())])
+        self.assertIn("io-meter@claude-io-meter", self.settings(".claude-old")["enabledPlugins"])
+        self.assertTrue(any("io-meter" in m for m in logs))
+        # once per version: a user who then removes it keeps it removed
+        s = self.settings(".claude-old")
+        s.pop("enabledPlugins")
+        (self.home / ".claude-old" / "settings.json").write_text(json.dumps(s))
+        self.assertEqual(server.refresh_profiles(self.data, "0.6.1"), [])
+        self.assertNotIn("enabledPlugins", self.settings(".claude-old"))
+
     def test_bad_inputs(self):
         with self.assertRaises(connect.ConnectError):
             self.wire(account="no spaces please")

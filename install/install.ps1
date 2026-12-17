@@ -308,7 +308,11 @@ function Install-ClaudeIoMeter {
     }
 
     # ------------------------------------------------------------------ 5. Claude Code profile
-    if ($SkipClaudeConfig) {
+    if ($Update) {
+        # Updates leave Claude Code's settings alone; the restarted server adds what a new
+        # version wires (such as the mod) to profiles once, and nothing else.
+        Step 5 "Leaving Claude Code settings as they are (update)"
+    } elseif ($SkipClaudeConfig) {
         Step 5 "Skipping Claude Code settings (-SkipClaudeConfig)"
     } else {
         $who = $(if ($Account) { " as '$Account'" } else { '' })

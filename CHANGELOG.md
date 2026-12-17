@@ -3,6 +3,16 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## v0.6.1 — 2026-12-17
+
+**Fixes**
+- Updating to v0.6.0 didn't turn the io-meter mod on. Updates leave Claude Code's
+  settings alone, so the step that adds the mod never ran. Now the server, once after
+  each update, adds the mod to the profiles this computer connected earlier, and
+  changes nothing else in their settings. Profiles set up with `--no-mod`, and ones that
+  no longer use the meter's status line, are left as they are. CI now checks this on
+  Windows with a profile wired by an older version.
+
 ## v0.6.0 — 2026-12-17
 
 **Limits from the desktop app and VS Code**

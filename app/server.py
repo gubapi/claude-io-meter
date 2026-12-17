@@ -1594,6 +1594,35 @@ class Server(ThreadingHTTPServer):
         return {"ok": True, "port": new_port, "url": f"{new_url}/" + (f"#token={tok}" if tok else "")}
 
 
+def refresh_profiles(data_dir, version=None, log=None) -> list:
+    """
+    Once per version: add what this version wires (the io-meter mod) to the Claude Code
+    profiles this computer connected earlier. Updates don't re-run the profile setup, and
+    leave everything else in settings.json alone; connect.refresh only adds the mod where
+    it's missing, skips profiles set up with --no-mod and ones that aren't ours any more.
+    """
+    version = version or VERSION
+    log = log or (lambda m: None)
+    if connect is None:
+        return []
+    marker = Path(data_dir) / "profiles-refreshed"
+    try:
+        if marker.read_text(encoding="utf-8").strip() == version:
+            return []
+    except OSError:
+        pass
+    res = connect.refresh(data_dir)
+    for n in res.get("notes") or []:
+        log(f"profiles: {n}")
+    if res.get("updated"):
+        log("profiles: turned on the io-meter mod for " + ", ".join(map(str, res["updated"])))
+    try:
+        marker.write_text(version, encoding="utf-8")
+    except OSError:
+        pass
+    return res.get("updated") or []
+
+
 def main():
     ap = argparse.ArgumentParser(description="Self-hosted token I/O meter for Claude Code")
     ap.add_argument("--host", default=os.environ.get("IOMETER_HOST", "127.0.0.1"))
@@ -1661,6 +1690,13 @@ def main():
         except Exception as e:
             sys.stderr.write(f"updates disabled: {e}\n")
     threading.Timer(2.0, srv.start_tray).start()
+
+    def profiles_once():
+        try:
+            refresh_profiles(srv.data_dir, log=lambda m: print(time.strftime("%Y-%m-%d %H:%M:%S"), m, flush=True))
+        except Exception as e:
+            sys.stderr.write(f"profiles: {e!r}\n")
+    threading.Thread(target=profiles_once, name="profiles", daemon=True).start()
     print(time.strftime("%Y-%m-%d %H:%M:%S"), end="  ")
     n_scoped = sum(1 for t in auth.tokens.values() if not t["admin"])
     print(f"claude-io-meter on http://{args.host}:{args.port}  db={args.db}  "
