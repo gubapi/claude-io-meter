@@ -3,6 +3,15 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## v0.5.2 — 2026-12-17
+
+A maintenance release to check that updates install from the dashboard. Nothing about
+how the app works has changed.
+
+If you're on Windows with v0.4.0 or v0.5.0, run the install line once (see v0.5.1). From
+v0.5.1 on, **Updates → Update now** installs this release, and **Roll back to 0.5.1** is
+there afterwards.
+
 ## v0.5.1 — 2026-12-17
 
 **If you're on Windows with v0.4.0 or v0.5.0, run the install line once:**
