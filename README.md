@@ -348,6 +348,11 @@ and **Updates → Roll back to …** puts it back and restarts. Automatic update
 the version you rolled back from until a newer one comes out. **Update now** still
 installs it if you ask.
 
+**Windows installs of v0.4.0 or v0.5.0** can't update themselves: their updater
+started the installer in a way Windows PowerShell can quit on, so **Update now** stays
+on "Updating". Run the install line once by hand to get v0.5.1 or later. Updates work
+from there on.
+
 **Computers connected to your server** (through an Accounts link) keep their status
 line at the server's version on their own. They check at most every 6 hours, and only
 when the versions differ.
@@ -358,7 +363,7 @@ Download a release and run the server:
 
 ```bash
 mkdir claude-io-meter && cd claude-io-meter
-curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.5.0.tar.gz | tar xz --strip-components=1
+curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.5.1.tar.gz | tar xz --strip-components=1
 python3 app/server.py                # http://127.0.0.1:8787
 python3 tools/fake_feed.py --multi   # optional: demo data
 ```
@@ -493,8 +498,16 @@ prompt, and look for `otlp: +N api_request`. If nothing shows up, run Claude Cod
 with `OTEL_LOGS_EXPORTER=console` to confirm it emits events on your plan.
 
 **The limit meters are empty.** They come from the status line, and only on Pro and
-Max. They update while Claude Code is running. Add `"refreshInterval": 60` to
-`statusLine` if you want samples while it sits idle.
+Max. Claude Code reports them with each response it gets, so they appear after the
+first message of a session.
+
+**The limits don't move when I use the Claude app.** The Claude apps (web, desktop,
+mobile) share your plan's limits with Claude Code, but they have no feed like Claude
+Code's status line, and reading claude.ai or reusing your sign-in would break
+[Anthropic's terms](#staying-inside-anthropics-terms). So the meters update at Claude
+Code's next request, and that reading includes everything you did in the apps in the
+meantime. Until then each meter says how old its reading is. For the live number, see
+[claude.ai/settings/usage](https://claude.ai/settings/usage).
 
 **"Unauthorized" on the dashboard.** Open it through the Start menu shortcut, or add
 `#token=<admin key>`. The key is in `accounts.json` (on Windows, under `data\`).

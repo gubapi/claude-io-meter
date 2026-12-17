@@ -122,6 +122,7 @@ function Get-Tooltip($glance) {
         $five = if ($null -ne $a.five_hour_pct) { "5h $([int]$a.five_hour_pct)%" } else { '5h -' }
         $left = Format-Until $a.five_hour_resets
         if ($left) { $five += " ($left)" }
+        if ($a.five_hour_ts -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $a.five_hour_ts) -gt 900) { $five += ' old' }
         $week = if ($null -ne $a.seven_day_pct) { " 7d $([int]$a.seven_day_pct)%" } else { '' }
         $lines += "$who$five$week"
     }

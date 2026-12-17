@@ -3,6 +3,32 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## v0.5.1 — 2026-12-17
+
+**If you're on Windows with v0.4.0 or v0.5.0, run the install line once:**
+
+```powershell
+irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1 | iex
+```
+
+Those versions can't update themselves (see the first fix), so **Update now** stays on
+"Updating" there. Your history, keys and settings are kept. After this, updates install
+from the dashboard again.
+
+**Fixes**
+- Windows self-update: the updater started the installer with no console and no output
+  handles, and Windows PowerShell can quit during startup like that without a word.
+  It now gets a hidden console of its own, its output goes to `data\update-launch.log`,
+  and if it stops early the Updates panel shows why instead of spinning. CI now runs a
+  real self-update through the server's Update button.
+- With several accounts, only the account that reported last had limits on the
+  dashboard and in the tray. Each account now shows its own.
+
+**Changes**
+- Each limit meter shows how old its reading is once it's more than 15 minutes old.
+  Limits come from Claude Code, so use in the Claude apps (which shares the same limits)
+  shows up at Claude Code's next request. The tray tooltip marks old readings too.
+
 ## v0.5.0 — 2026-12-17
 
 **Alerts and forecasts**

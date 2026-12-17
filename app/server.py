@@ -730,17 +730,20 @@ class Store:
                 f"""SELECT {ACCT} AS account, ts, {w}_pct AS pct, {w}_resets AS resets
                     FROM limits l
                     WHERE {w}_pct IS NOT NULL AND (? IS NULL OR {ACCT} = ?)
-                      AND ts = (SELECT MAX(ts) FROM limits l2
-                                WHERE COALESCE(l2.account,'{DEFAULT_ACCOUNT}') = {ACCT}
+                      AND ts = (SELECT MAX(l2.ts) FROM limits l2
+                                WHERE COALESCE(l2.account,'{DEFAULT_ACCOUNT}')
+                                      = COALESCE(l.account,'{DEFAULT_ACCOUNT}')
                                   AND l2.{w}_pct IS NOT NULL)""", (account, account))
             for r in rows:
                 d = out.setdefault(r["account"], {"account": r["account"], "ts": r["ts"],
                                                   "five_hour_pct": None, "five_hour_resets": None,
-                                                  "seven_day_pct": None, "seven_day_resets": None})
+                                                  "five_hour_ts": None, "seven_day_pct": None,
+                                                  "seven_day_resets": None, "seven_day_ts": None})
                 d["ts"] = max(d["ts"], r["ts"])
                 expired = r["resets"] and r["resets"] < now  # Claude Code drops a window once it resets
                 d[f"{w}_pct"] = None if expired else r["pct"]
                 d[f"{w}_resets"] = r["resets"]
+                d[f"{w}_ts"] = r["ts"]  # when Claude Code last reported it
         return out
 
     def summary(self, hours: float, tz_offset_s: int, account=None, visible=None,
@@ -1471,6 +1474,7 @@ class Server(ThreadingHTTPServer):
             f5 = (fcs.get(a) or {}).get("five_hour") or {}
             rows.append({"account": a, "five_hour_pct": l.get("five_hour_pct"),
                          "five_hour_resets": l.get("five_hour_resets"),
+                         "five_hour_ts": l.get("five_hour_ts"),
                          "seven_day_pct": l.get("seven_day_pct"),
                          "seven_day_resets": l.get("seven_day_resets"),
                          "eta": f5.get("eta") if f5.get("before_reset") else None})

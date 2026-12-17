@@ -172,6 +172,7 @@
     .frow > label:first-child { min-width:100%; }
   }
   .err { background:#3b1f2b; border-color:var(--red); color:var(--red); margin-bottom:12px; display:none; }
+  .mini.stale .bar i { opacity:.55; }
 </style>
 </head>
 <body>
@@ -363,7 +364,13 @@
     return `<div class="fc">Usage isn't rising right now.</div>`;
   }
 
-  function meter(el, label, pct, resets, fc) {
+  // Limits arrive only when Claude Code talks to Claude. Use in the Claude apps counts
+  // toward the same limits but shows up here at Claude Code's next request.
+  const STALE = 15 * 60;
+  const staleNote = (ts) => ts && Date.now() / 1000 - ts > STALE
+    ? `As of ${ago(ts)}. Claude app use since then shows up at Claude Code's next request` : "";
+
+  function meter(el, label, pct, resets, fc, ts) {
     if (pct == null) {
       el.innerHTML = `<div class="row"><span class="muted">${label}</span></div>
         <div class="pct" style="color:var(--o0)">—</div>
@@ -375,7 +382,7 @@
         <span class="muted">${left ? "resets in " + left : ""}</span></div>
       <div class="pct" style="color:${pctColor(pct)}">${pct.toFixed(1)}%</div>
       <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>
-      ${forecastLine(fc)}`;
+      ${staleNote(ts) ? `<div class="muted fc">${esc(staleNote(ts))}</div>` : forecastLine(fc)}`;
   }
 
   function render() {
@@ -391,8 +398,8 @@
       const who = account || (data.accounts[0] && data.accounts.length === 1 ? data.accounts[0].account : "");
       const sfx = who && who !== "default" ? ` · ${esc(who)}` : "";
       const F = data.forecast || {};
-      meter($("m5"), "5-hour limit" + sfx, L.five_hour_pct ?? null, L.five_hour_resets, F.five_hour);
-      meter($("m7"), "7-day limit" + sfx, L.seven_day_pct ?? null, L.seven_day_resets, F.seven_day);
+      meter($("m5"), "5-hour limit" + sfx, L.five_hour_pct ?? null, L.five_hour_resets, F.five_hour, L.five_hour_ts);
+      meter($("m7"), "7-day limit" + sfx, L.seven_day_pct ?? null, L.seven_day_resets, F.seven_day, L.seven_day_ts);
     }
     $("setBtn").style.display = data.admin && !data.scoped ? "" : "none";
     healthBanner();
@@ -436,11 +443,12 @@
       tr.addEventListener("click", () => setAccount(account === tr.dataset.acct ? "" : tr.dataset.acct)));
   }
 
-  function miniBar(label, pct, resets, fc) {
+  function miniBar(label, pct, resets, fc, ts) {
     if (pct == null) return `<div class="mini"><span>${label}</span><div class="bar"></div><span>—</span></div>`;
     const left = until(resets);
-    const warn = fc && fc.eta && fc.before_reset ? ` · limit in ${inMins(fc.eta)} at this pace` : "";
-    return `<div class="mini" title="${left ? "resets in " + left : ""}${warn}"><span>${label}</span>
+    const stale = staleNote(ts);
+    const warn = !stale && fc && fc.eta && fc.before_reset ? ` · limit in ${inMins(fc.eta)} at this pace` : "";
+    return `<div class="mini${stale ? " stale" : ""}" title="${left ? "resets in " + left : ""}${warn}${stale ? " · " + esc(stale) : ""}"><span>${label}</span>
       <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>
       <span style="color:${pctColor(pct)}">${pct.toFixed(0)}%${warn ? " ⚠" : ""}</span></div>`;
   }
@@ -451,8 +459,9 @@
       const none = L.five_hour_pct == null && L.seven_day_pct == null;
       return `<div class="card acct-card"><div class="top"><b data-acct="${esc(a.account)}">${esc(a.account)}</b>
           <span class="muted">${fmt(a.input_tokens)} in · ${fmt(a.output_tokens)} out</span></div>
-        ${miniBar("5h", L.five_hour_pct ?? null, L.five_hour_resets, (a.forecast || {}).five_hour)}
-        ${miniBar("7d", L.seven_day_pct ?? null, L.seven_day_resets, (a.forecast || {}).seven_day)}
+        ${miniBar("5h", L.five_hour_pct ?? null, L.five_hour_resets, (a.forecast || {}).five_hour, L.five_hour_ts)}
+        ${miniBar("7d", L.seven_day_pct ?? null, L.seven_day_resets, (a.forecast || {}).seven_day, L.seven_day_ts)}
+        ${!none && staleNote(L.five_hour_ts || L.seven_day_ts) ? `<div class="muted" style="margin-top:6px">${esc(staleNote(L.five_hour_ts || L.seven_day_ts))}</div>` : ""}
         ${none ? `<div class="muted" style="margin-top:6px">No limit data. Pro/Max plans report it; Team and API accounts don't.</div>` : ""}
       </div>`;
     }).join("");

@@ -90,6 +90,15 @@ class ForecastTest(Base):
         l = self.store.latest_limits()["work"]
         self.assertEqual(l["five_hour_pct"], 60)
         self.assertEqual(l["seven_day_pct"], 30)
+        self.assertAlmostEqual(l["five_hour_ts"], self.now - 600, delta=1)
+        self.assertAlmostEqual(l["seven_day_ts"], self.now - 60, delta=1)
+        # every account keeps its own newest value, not just the one that reported last
+        self.limits("home", [(7200, 41)], self.now + 1800)
+        self.limits("home", [(7300, 12)], self.now + 99999, window="seven_day")
+        both = self.store.latest_limits()
+        self.assertEqual((both["work"]["five_hour_pct"], both["home"]["five_hour_pct"]), (60, 41))
+        self.assertEqual(both["home"]["seven_day_pct"], 12)
+        self.assertEqual(self.store.latest_limits("home")["home"]["five_hour_pct"], 41)
         self.limits("old", [(600, 60)], self.now - 10)  # reset already
         self.assertIsNone(self.store.latest_limits()["old"]["five_hour_pct"])
 
