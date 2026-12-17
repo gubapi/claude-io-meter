@@ -81,9 +81,9 @@ jobs:
           $acc = Get-Content (Join-Path $root 'data\accounts.json') -Raw | ConvertFrom-Json
           $tok = ($acc.tokens.PSObject.Properties | Where-Object { $_.Value.admin -eq $true } | Select-Object -First 1).Name
           if (-not $tok) { throw 'no admin key in accounts.json' }
-          $H = @{ Authorization = "Bearer $tok" }
+          $AuthHeaders = @{ Authorization = "Bearer $tok" }
           function Api($method, $path, $body, $port = 8787) {
-            $req = @{ Uri = "http://127.0.0.1:$port$path"; Method = $method; Headers = $H }
+            $req = @{ Uri = "http://127.0.0.1:$port$path"; Method = $method; Headers = $AuthHeaders }
             if ($null -ne $body) { $req.Body = ($body | ConvertTo-Json -Depth 5 -Compress); $req.ContentType = 'application/json' }
             Invoke-RestMethod @req
           }
@@ -115,12 +115,12 @@ jobs:
           $n = Api POST /api/admin/alerts/test @{}
           if ($n.ok) { "test notification sent via $($n.method)" } else { Write-Host "::notice title=notification::test notification did not show on the runner: $($n.error)" }
           $null = Api POST /api/admin/settings @{ statusline = @{ compact = $true } }
-          $reply = Invoke-RestMethod http://127.0.0.1:8787/ingest/statusline -Method Post -ContentType 'application/json' -Headers $H -Body '{"session_id":"ci-2"}'
+          $reply = Invoke-RestMethod http://127.0.0.1:8787/ingest/statusline -Method Post -ContentType 'application/json' -Headers $AuthHeaders -Body '{"session_id":"ci-2"}'
           if (-not $reply.prefs.compact) { throw 'status line reply is missing the preferences' }
 
           # backups
           $zip = Join-Path $env:RUNNER_TEMP 'backup.zip'
-          Invoke-WebRequest http://127.0.0.1:8787/api/admin/backup.zip -Headers $H -OutFile $zip -UseBasicParsing
+          Invoke-WebRequest http://127.0.0.1:8787/api/admin/backup.zip -Headers $AuthHeaders -OutFile $zip -UseBasicParsing
           if ((Get-Item $zip).Length -lt 1000) { throw 'backup is too small' }
           $b = Api POST /api/admin/backups @{}
           $r = Api POST /api/admin/restore @{ name = $b.created }
