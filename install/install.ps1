@@ -362,8 +362,9 @@ function Install-ClaudeIoMeter {
     Write-Host ""
     Write-Host "  Done." -ForegroundColor Green
     if (-not $ConnectMode) {
-        Write-Host "  Dashboard:  $dashUrl"
-        Write-Host "              (also in the Start menu as 'Claude IO Meter')" -ForegroundColor DarkGray
+        # never print the key: this output can end up in data\update.log, a terminal transcript or a CI log
+        Write-Host "  Dashboard:  Start menu > 'Claude IO Meter' (opens it signed in)"
+        Write-Host "              http://127.0.0.1:$Port" -ForegroundColor DarkGray
         Write-Host "  Accounts:   add more from the dashboard's Accounts button; no restart needed." -ForegroundColor DarkGray
     }
     if (-not $SkipClaudeConfig) {

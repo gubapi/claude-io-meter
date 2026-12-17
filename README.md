@@ -363,7 +363,7 @@ Download a release and run the server:
 
 ```bash
 mkdir claude-io-meter && cd claude-io-meter
-curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.5.2.tar.gz | tar xz --strip-components=1
+curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.5.3.tar.gz | tar xz --strip-components=1
 python3 app/server.py                # http://127.0.0.1:8787
 python3 tools/fake_feed.py --multi   # optional: demo data
 ```

@@ -217,6 +217,10 @@ jobs:
             throw "the server did not update itself to 9.9.9 within 3 minutes (state: $state)"
           }
           "self-updated to $($h.version)"
+          foreach ($f in 'update.log', 'update-launch.log') {
+            $p = Join-Path $data $f
+            if ((Test-Path $p) -and ((Get-Content $p -Raw) -match [regex]::Escape($tok))) { throw "$f contains the dashboard key" }
+          }
           $u = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates -Headers $AuthHeaders
           if (-not $u.last_result.ok) { throw "update state says it failed: $($u.last_result | ConvertTo-Json -Compress)" }
           Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue

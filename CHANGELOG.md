@@ -3,6 +3,15 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## v0.5.3 — 2026-12-17
+
+**Security**
+- The installer no longer prints the dashboard link with its admin key. During a
+  self-update that output goes to `data\update.log`, so the key ended up in the log.
+  The installer now points to the Start menu shortcut (which opens the dashboard signed
+  in) and prints the plain address. The next update deletes the old `update.log`, or you
+  can delete it yourself now. CI checks that the update logs don't contain the key.
+
 ## v0.5.2 — 2026-12-17
 
 A maintenance release to check that updates install from the dashboard. Nothing about
