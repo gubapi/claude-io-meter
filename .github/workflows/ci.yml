@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# a newer push to the same branch replaces runs still waiting
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     name: Tests (${{ matrix.os }})
@@ -16,7 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is on hold (its runners were queueing for hours). To bring it back, set the
+        # repository variable MACOS_CI to true: Settings -> Secrets and variables -> Actions.
+        os: ${{ fromJSON(vars.MACOS_CI == 'true' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6

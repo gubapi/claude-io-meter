@@ -523,6 +523,10 @@ shows what the same usage would cost on the API. Subscriptions aren't billed per
 
 ## Development
 
+CI runs the tests on Linux and Windows, plus a full install, upgrade and uninstall on
+Windows. macOS runs are on hold. Set the repository variable `MACOS_CI` to `true` to
+bring them back.
+
 ```bash
 python3 tools/ci_tests.py                   # all tests (end-to-end against a real server)
 python3 app/server.py -v &                  # run locally
