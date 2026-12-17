@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
   pull_request:
   workflow_call:   # the release workflow runs this first
 
@@ -166,6 +166,65 @@ jobs:
           $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
           $want = (Get-Content .\app\VERSION -Raw).Trim()
           if ($h.version -ne $want) { throw "expected $want after reinstall, got $($h.version)" }
+
+      - name: Self-update through the server (what Update now runs)
+        shell: powershell
+        run: |
+          trap { Write-Host "::error title=self-update::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $data = Join-Path $root 'data'
+          $py = Join-Path $root 'python\python.exe'
+          $acc = Get-Content (Join-Path $data 'accounts.json') -Raw | ConvertFrom-Json
+          $tok = ($acc.tokens.PSObject.Properties | Where-Object { $_.Value.admin -eq $true } | Select-Object -First 1).Name
+          $AuthHeaders = @{ Authorization = "Bearer $tok" }
+
+          # a stand-in for GitHub offering v9.9.9 (this checkout, relabelled)
+          $fakeLog = Join-Path $env:RUNNER_TEMP 'fake-release.log'
+          $fake = Start-Process -FilePath $py -ArgumentList @("`"$PWD\tools\fake_release.py`"", '--port', '8899', '--version', '9.9.9') -NoNewWindow -PassThru -RedirectStandardOutput $fakeLog
+          for ($i = 0; $i -lt 20; $i++) { Start-Sleep 1; try { $null = Invoke-RestMethod http://127.0.0.1:8899/api/repos/x/releases/latest; break } catch { } }
+
+          # restart the installed server the way autostart does, pointed at the stand-in
+          $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').ClaudeIoMeter
+          if ($run -notmatch '^"([^"]+)"\s+(.*)$') { throw "can't read the autostart entry: $run" }
+          $pyw = $Matches[1]; $rest = $Matches[2]
+          Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*claude-io-meter*server.py*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+          Start-Sleep 1
+          $env:IOMETER_UPDATE_API = 'http://127.0.0.1:8899/api'
+          $env:IOMETER_UPDATE_DOWNLOAD = 'http://127.0.0.1:8899/codeload'
+          Start-Process -FilePath $pyw -ArgumentList $rest -WorkingDirectory $root
+          $up = $false
+          for ($i = 0; $i -lt 30 -and -not $up; $i++) { Start-Sleep 1; try { $up = (Invoke-RestMethod http://127.0.0.1:8787/healthz -TimeoutSec 2).ok } catch { } }
+          if (-not $up) { throw 'server did not start' }
+
+          $c = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates/check -Method Post -ContentType 'application/json' -Body '{}' -Headers $AuthHeaders
+          if (-not $c.available) { throw "v9.9.9 was not offered: $($c | ConvertTo-Json -Compress -Depth 4)" }
+          $null = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates/apply -Method Post -ContentType 'application/json' -Body '{}' -Headers $AuthHeaders
+          'Update now pressed; waiting for 9.9.9'
+          $ok = $false; $h = $null
+          for ($i = 0; $i -lt 90 -and -not $ok; $i++) {
+            Start-Sleep 2
+            try { $h = Invoke-RestMethod http://127.0.0.1:8787/healthz -TimeoutSec 2; $ok = ($h.version -eq '9.9.9') } catch { }
+          }
+          if (-not $ok) {
+            foreach ($f in 'update-launch.log', 'update.log', 'update-state.json') {
+              $p = Join-Path $data $f
+              "== $f"; if (Test-Path $p) { Get-Content $p -Raw } else { '(missing)' }
+            }
+            Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | ForEach-Object { "ps $($_.ProcessId): $($_.CommandLine)" }
+            "== fake release"; Get-Content $fakeLog -Raw -ErrorAction SilentlyContinue
+            $state = Get-Content (Join-Path $data 'update-state.json') -Raw -ErrorAction SilentlyContinue
+            throw "the server did not update itself to 9.9.9 within 3 minutes (state: $state)"
+          }
+          "self-updated to $($h.version)"
+          $u = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates -Headers $AuthHeaders
+          if (-not $u.last_result.ok) { throw "update state says it failed: $($u.last_result | ConvertTo-Json -Compress)" }
+          Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue
+
+          # back to this build for the uninstall test
+          Remove-Item Env:IOMETER_UPDATE_API, Env:IOMETER_UPDATE_DOWNLOAD
+          & .\install\install.ps1 -SourceDir $PWD -Update
+          if ($global:IoMeterInstallFailed) { throw "reinstall: $global:IoMeterInstallError" }
 
       - name: Uninstall (what Settings > Apps runs)
         shell: powershell
