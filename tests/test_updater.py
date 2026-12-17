@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 import zipfile
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -227,6 +228,56 @@ class UpdaterTest(unittest.TestCase):
         u.apply("v0.5.0")                                 # asked for explicitly
         self.assertEqual(self.version(), "0.5.0")
         self.assertIsNone(u.status()["skipped"])
+
+    def test_windows_installer_launch(self):
+        """The installer gets a hidden console and real handles, and an early exit is reported."""
+        u = self.make(kind="windows")
+        u.busy = True
+        top = Path(self.tmp.name) / "stage" / "claude-io-meter-0.5.1"
+        calls = []
+        log = self.data / "update.log"
+
+        class FakeProc:
+            pid = 4242
+
+            def __init__(self, args, creationflags=0, **kw):
+                calls.append((args, creationflags, kw))
+                self.out = kw["stdout"]
+
+            def wait(self, timeout=None):
+                # PowerShell's *> writes UTF-16
+                log.write_bytes("\ufeffStep 4 Starting the server\r\nPort 8787 is already in use.\r\n".encode("utf-16-le"))
+                return 1
+
+        self.data.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(updater.subprocess, "Popen", FakeProc), \
+             mock.patch.object(updater.time, "sleep", lambda s: None):
+            u._apply_windows(top, "v0.5.1")
+            for th in threading.enumerate():
+                if th.name == "installer-watch":
+                    th.join(5)
+        args, flags, kw = calls[0]
+        self.assertFalse(flags & 0x00000008, "must not be DETACHED_PROCESS")
+        self.assertTrue(flags & 0x08000000, "needs CREATE_NO_WINDOW")
+        self.assertIs(kw["stdin"], updater.subprocess.DEVNULL)
+        self.assertIn("-Update", args[-1])
+        self.assertIn("starting the installer for v0.5.1",
+                      (self.data / "update-launch.log").read_text(encoding="utf-8"))
+        st = u.status()
+        self.assertIsNone(st["pending"])
+        self.assertFalse(u.busy)
+        self.assertFalse(st["last_result"]["ok"])
+        self.assertIn("exit code 1", st["last_result"]["error"])
+        self.assertIn("Port 8787 is already in use.", st["last_result"]["error"])
+        self.assertTrue((self.root / "app.previous").is_dir())
+
+    def test_log_tail(self):
+        f = Path(self.tmp.name) / "x.log"
+        f.write_bytes("a\r\n\r\nb\r\nc\r\n".encode("utf-16"))
+        self.assertEqual(updater._tail(f), "b | c")
+        f.write_text("only header\n", encoding="utf-8")
+        self.assertEqual(updater._tail(f, skip_first=True), "")
+        self.assertEqual(updater._tail(Path(self.tmp.name) / "missing.log"), "")
 
     def test_release_whose_version_file_disagrees_is_refused(self):
         self.gh.publish("v0.7.0", version="0.6.9")  # would loop forever if installed

@@ -96,6 +96,22 @@ def _write_json(path: Path, obj) -> None:
     os.replace(tmp, path)
 
 
+def _tail(path: Path, lines=2, skip_first=False) -> str:
+    """Last lines of a log, whether PowerShell wrote it as UTF-16 or UTF-8."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", "replace")
+    else:
+        text = raw.decode("utf-8-sig", "replace")
+    rows = [r.strip() for r in text.splitlines() if r.strip()]
+    if skip_first:
+        rows = rows[1:]
+    return " | ".join(rows[-lines:])
+
+
 def _read_text(path: Path, default=""):
     try:
         return path.read_text(encoding="utf-8").strip()
@@ -370,14 +386,51 @@ class Updater:
         self._keep_previous()
         q = lambda p: "'" + str(p).replace("'", "''") + "'"
         log = self.data / "update.log"
-        script = (f"& {q(top / 'install' / 'install.ps1')} -SourceDir {q(top)} -Update "
-                  f"*> {q(log)}")
+        launch_log = self.data / "update-launch.log"
+        for f in (log, launch_log):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        script = (f"& {q(top / 'install' / 'install.ps1')} -SourceDir {q(top)} -Update *> {q(log)}; "
+                  "if ($global:IoMeterInstallFailed) { exit 1 }")
+        args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-WindowStyle", "Hidden", "-Command", script]
         self._save(pending={"tag": tag, "version": tag.lstrip("vV"), "at": time.time()})
-        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
-        subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                          "-WindowStyle", "Hidden", "-Command", script],
-                         cwd=str(self.data), creationflags=flags, close_fds=True)
-        self._log(f"installer started for {tag}; it will restart the server")
+        # A hidden console of its own (CREATE_NO_WINDOW) and real standard handles. Started
+        # with no console at all (DETACHED_PROCESS), Windows PowerShell can exit during
+        # startup without a word, which left v0.4.0 installs stuck on "Updating".
+        base = 0x08000000 | 0x00000200            # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        with open(launch_log, "w", encoding="utf-8") as lf:
+            lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} starting the installer for {tag}\n")
+            lf.flush()
+            kw = dict(cwd=str(self.data), stdin=subprocess.DEVNULL, stdout=lf,
+                      stderr=subprocess.STDOUT, close_fds=True)
+            try:   # leave any job object, so stopping this server can't take the installer with it
+                proc = subprocess.Popen(args, creationflags=base | 0x01000000, **kw)
+            except OSError:
+                proc = subprocess.Popen(args, creationflags=base, **kw)
+        self._log(f"installer started for {tag} (pid {proc.pid}); it will restart the server")
+        threading.Thread(target=self._watch_installer, args=(proc, tag, log, launch_log),
+                         name="installer-watch", daemon=True).start()
+
+    def _watch_installer(self, proc, tag, log, launch_log, timeout=900) -> None:
+        """
+        A working installer stops this server, so if it exits while we're still here,
+        the update didn't happen: say why instead of showing "Updating" forever.
+        """
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return
+        time.sleep(1)
+        detail = _tail(log) or _tail(launch_log, skip_first=True) or "it wrote nothing"
+        how = f"exit code {code}" if code else "it exited without restarting the server"
+        self._save(pending=None, failed=tag, last_result={
+            "ok": False, "tag": tag, "at": time.time(),
+            "error": f"The installer stopped before updating ({how}): {detail}"[:400]})
+        self.busy = False
+        self._log(f"installer for {tag} exited early ({how}): {detail}")
 
     def rollback(self) -> dict:
         """Put app.previous back in place and restart."""
