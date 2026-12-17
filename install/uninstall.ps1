@@ -74,6 +74,9 @@ Say "  Removing Claude I/O Meter" 'White'
 $procs = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -like "*$AppDir*server.py*" }
 foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -like "*$AppDir*tray.ps1*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 if ($procs) { Start-Sleep -Milliseconds 800; Say "    stopped the server" 'DarkGray' }
 
 Remove-ItemProperty -Path $RunKey -Name 'ClaudeIoMeter' -ErrorAction SilentlyContinue

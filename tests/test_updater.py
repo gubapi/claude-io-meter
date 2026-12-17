@@ -189,6 +189,45 @@ class UpdaterTest(unittest.TestCase):
         u.tick()
         self.assertFalse(any("/codeload/" in r for r in self.gh.requests[n:]))
 
+    def test_rollback(self):
+        u = self.make()
+        with self.assertRaises(updater.UpdateError):
+            u.rollback()                                  # nothing to go back to yet
+        self.gh.publish("v0.5.0")
+        u.set_mode("release")
+        u.check()
+        u.apply()
+        self.assertEqual(u.status()["previous_version"], "0.4.0")
+        res = u.rollback()
+        self.assertEqual((res["from"], res["to"], res["skipped"]), ("0.5.0", "0.4.0", "v0.5.0"))
+        self.assertEqual(self.version(), "0.4.0")
+        self.assertFalse((self.root / "app.previous").exists())
+        self.assertEqual(self.restarts, 2)
+        st = u.status()
+        self.assertEqual(st["skipped"], "v0.5.0")
+        self.assertIsNone(st["previous_version"])
+        self.assertTrue(st["last_result"]["rolled_back"])
+        u._save(last_check=0)                             # the schedule leaves v0.5.0 alone
+        n = len(self.gh.requests)
+        u.tick()
+        self.assertFalse(any("/codeload/" in r for r in self.gh.requests[n:]))
+        self.assertEqual(self.version(), "0.4.0")
+        self.gh.publish("v0.5.1")                         # a newer release is installed again
+        u._save(last_check=0)
+        u.tick()
+        self.assertEqual(self.version(), "0.5.1")
+
+    def test_update_now_installs_a_skipped_release(self):
+        self.gh.publish("v0.5.0")
+        u = self.make()
+        u.check()
+        u.apply()
+        u.rollback()
+        u.check()
+        u.apply("v0.5.0")                                 # asked for explicitly
+        self.assertEqual(self.version(), "0.5.0")
+        self.assertIsNone(u.status()["skipped"])
+
     def test_release_whose_version_file_disagrees_is_refused(self):
         self.gh.publish("v0.7.0", version="0.6.9")  # would loop forever if installed
         u = self.make()

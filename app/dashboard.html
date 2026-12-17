@@ -2,7 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1e1e2e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="I/O Meter">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <title>Claude I/O meter</title>
 <style>
   :root {
@@ -120,6 +128,49 @@
   .kv dd { margin:0; }
   .newver { background:var(--base); border:1px solid var(--s0); border-radius:8px; padding:10px 12px; margin-top:12px;
             display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+  .fc { font-size:12px; margin-top:8px; color:var(--o0); }
+  .fc.hot { color:var(--red); } .fc.warm { color:var(--yellow); }
+  .health { margin-bottom:12px; display:grid; gap:8px; }
+  .issue { display:flex; gap:12px; align-items:flex-start; justify-content:space-between; padding:10px 14px;
+           border-radius:10px; border:1px solid var(--s0); background:var(--mantle); }
+  .issue.warning { border-color:#f9e2af66; background:#2c2a24; }
+  .issue b { display:block; font-weight:600; margin-bottom:2px; }
+  .issue .x { font-size:18px; }
+  .alerts-list { list-style:none; margin:0; padding:0; }
+  .alerts-list li { padding:8px 0; border-bottom:1px solid var(--s0); font-size:13px; }
+  .alerts-list li:last-child { border-bottom:0; }
+  .alerts-list b { font-weight:600; }
+  .tipbadge { font-size:10px; color:var(--yellow); border:1px solid #f9e2af55; border-radius:99px; padding:0 6px;
+              margin-left:6px; vertical-align:1px; cursor:help; }
+  .hints { margin:0 0 12px; padding:10px 14px; border-radius:8px; background:var(--base); border:1px solid var(--s0); }
+  .hints p { margin:4px 0; font-size:13px; }
+  .daterange { display:none; gap:6px; align-items:center; }
+  .daterange input { background:var(--mantle); color:var(--text); border:1px solid var(--s0); border-radius:8px;
+                     padding:5px 8px; font:inherit; color-scheme:dark; }
+  .tabs-bar { display:flex; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--s0); margin:-4px 0 14px; }
+  .tabs-bar button { background:none; border:0; border-bottom:2px solid transparent; color:var(--sub);
+                     padding:8px 10px; cursor:pointer; font:inherit; }
+  .tabs-bar button.on { color:var(--text); border-bottom-color:var(--blue); }
+  .frow { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:8px 0; }
+  .frow > label:first-child { min-width:150px; color:var(--sub); font-size:13px; }
+  .frow input[type=text], .frow input[type=number], .frow select {
+    background:var(--base); color:var(--text); border:1px solid var(--s0); border-radius:8px;
+    padding:6px 9px; font:inherit; width:110px; }
+  .preview { font:12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--crust);
+             border:1px solid var(--s0); border-radius:8px; padding:10px 12px; white-space:pre-wrap; margin-top:10px; }
+  .grid-chk { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:4px 14px; }
+  @media (max-width: 640px) {
+    .wrap { padding:14px 12px 40px; }
+    header { gap:8px; }
+    h1 span, #updated { display:none; }
+    .tiles { grid-template-columns:repeat(2, 1fr); }
+    .tile .v { font-size:20px; }
+    #sessions th:nth-child(4), #sessions td:nth-child(4),
+    #sessions th:nth-child(7), #sessions td:nth-child(7),
+    #prompts th:nth-child(3), #prompts td:nth-child(3) { display:none; }
+    .modal { padding:16px 14px; }
+    .frow > label:first-child { min-width:100%; }
+  }
   .err { background:#3b1f2b; border-color:var(--red); color:var(--red); margin-bottom:12px; display:none; }
 </style>
 </head>
@@ -131,13 +182,19 @@
     <select id="acct" style="display:none" aria-label="Account"></select>
     <button class="btn" id="acctBtn" style="display:none">Accounts</button>
     <button class="btn" id="updBtn" style="display:none">Updates<span class="dot-new" id="updDot" hidden></span></button>
+    <button class="btn" id="setBtn" style="display:none">Settings</button>
     <div class="seg" id="range">
-      <button data-h="24" class="on">24h</button><button data-h="168">7d</button><button data-h="720">30d</button>
+      <button data-h="24" class="on">24h</button><button data-h="168">7d</button><button data-h="720">30d</button><button data-h="custom">Custom</button>
     </div>
+    <div class="daterange" id="daterange">
+      <input type="date" id="dFrom" aria-label="From"><span class="muted">to</span><input type="date" id="dTo" aria-label="To">
+    </div>
+    <button class="btn" id="csvBtn" title="Download the requests in this range as CSV">Export CSV</button>
     <span class="muted" id="updated">loading…</span>
   </header>
 
   <div class="card err" id="err"></div>
+  <div class="health" id="health"></div>
 
   <div class="grid limits" id="limits1">
     <div class="card meter" id="m5"></div>
@@ -159,6 +216,17 @@
 
   <div class="grid two">
     <div class="card">
+      <h2>Most expensive prompts</h2>
+      <div class="scroll"><table id="prompts"></table></div>
+    </div>
+    <div class="card">
+      <h2>Alerts</h2>
+      <ul class="alerts-list" id="alerts"></ul>
+    </div>
+  </div>
+
+  <div class="grid two">
+    <div class="card">
       <h2>Sessions</h2>
       <div class="scroll"><table id="sessions"></table></div>
     </div>
@@ -176,6 +244,7 @@
 
   <div class="card" id="detail" style="margin-top:12px; display:none">
     <h2 id="detailTitle">Requests</h2>
+    <div id="detailHints"></div>
     <div class="scroll"><table id="requests"></table></div>
   </div>
 
@@ -201,10 +270,17 @@
     { key: "cache_read_tokens",     label: "Cache read",  color: "var(--teal)",  cache: true  },
   ];
   const hashParams = new URLSearchParams(location.hash.slice(1));
-  let token = hashParams.get("token") || "";
+  const store = {  // per-device conveniences; storage can be unavailable
+    get(k) { try { return localStorage.getItem("iometer." + k); } catch { return null; } },
+    set(k, v) { try { v == null ? localStorage.removeItem("iometer." + k) : localStorage.setItem("iometer." + k, v); } catch { } },
+  };
+  let token = hashParams.get("token") || store.get("token") || "";
+  if (hashParams.get("token")) store.set("token", token);  // so the home-screen app opens signed in
   let headers = token ? { Authorization: "Bearer " + token } : {};
   const $ = (id) => document.getElementById(id);
-  let hours = 24, data = null, selected = null;
+  let hours = 24, data = null, selected = null, customRange = null;
+  let openOnLoad = hashParams.get("open");
+  if ("serviceWorker" in navigator && isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
   let account = hashParams.get("account") || "";   // "" = all accounts
 
   function setAccount(a) {
@@ -243,6 +319,14 @@
   };
   const pctColor = (p) => p < 50 ? "var(--green)" : p < 80 ? "var(--yellow)" : "var(--red)";
 
+  function rangeQuery(extra) {
+    const q = new URLSearchParams({ tz: -new Date().getTimezoneOffset(), ...(extra || {}) });
+    if (customRange) { q.set("from", customRange.from); q.set("to", customRange.to); }
+    else q.set("hours", hours);
+    if (account) q.set("account", account);
+    return q.toString();
+  }
+
   async function api(path) {
     const r = await fetch(path, { headers, cache: "no-store" });
     if (r.status === 401) throw new Error("Unauthorized: open this page as /#token=YOUR_TOKEN");
@@ -252,20 +336,34 @@
 
   async function load() {
     try {
-      const tz = -new Date().getTimezoneOffset();
-      const q = new URLSearchParams({ hours, tz });
-      if (account) q.set("account", account);
-      data = await api(`/api/summary?${q}`);
+      data = await api(`/api/summary?${rangeQuery()}`);
       $("err").style.display = "none";
       render();
       if (selected) loadDetail(selected, false);
+      if (openOnLoad) {
+        const what = openOnLoad; openOnLoad = null;
+        if (what === "updates" && data.admin) { modal.open(); showUpdates(); }
+        if (what === "settings" && data.admin) { modal.open(); showSettings(); }
+        if (what === "accounts" && data.admin) { modal.open(); showAccounts(); }
+      }
     } catch (e) {
       $("err").textContent = e.message;
       $("err").style.display = "block";
     }
   }
 
-  function meter(el, label, pct, resets) {
+  const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const inMins = (ts) => { const m = Math.max(1, Math.round((ts - Date.now() / 1000) / 60));
+                           return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; };
+  function forecastLine(fc) {
+    if (!fc) return "";
+    if (fc.eta && fc.before_reset)
+      return `<div class="fc ${fc.minutes <= 60 ? "hot" : "warm"}">At this pace you'll hit it in ${inMins(fc.eta)} (around ${clock(fc.eta)}).</div>`;
+    if (fc.eta) return `<div class="fc">At this pace it resets before you reach it.</div>`;
+    return `<div class="fc">Usage isn't rising right now.</div>`;
+  }
+
+  function meter(el, label, pct, resets, fc) {
     if (pct == null) {
       el.innerHTML = `<div class="row"><span class="muted">${label}</span></div>
         <div class="pct" style="color:var(--o0)">—</div>
@@ -276,7 +374,8 @@
     el.innerHTML = `<div class="row"><span class="muted">${label}</span>
         <span class="muted">${left ? "resets in " + left : ""}</span></div>
       <div class="pct" style="color:${pctColor(pct)}">${pct.toFixed(1)}%</div>
-      <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>`;
+      <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>
+      ${forecastLine(fc)}`;
   }
 
   function render() {
@@ -291,9 +390,14 @@
     else {
       const who = account || (data.accounts[0] && data.accounts.length === 1 ? data.accounts[0].account : "");
       const sfx = who && who !== "default" ? ` · ${esc(who)}` : "";
-      meter($("m5"), "5-hour limit" + sfx, L.five_hour_pct ?? null, L.five_hour_resets);
-      meter($("m7"), "7-day limit" + sfx, L.seven_day_pct ?? null, L.seven_day_resets);
+      const F = data.forecast || {};
+      meter($("m5"), "5-hour limit" + sfx, L.five_hour_pct ?? null, L.five_hour_resets, F.five_hour);
+      meter($("m7"), "7-day limit" + sfx, L.seven_day_pct ?? null, L.seven_day_resets, F.seven_day);
     }
+    $("setBtn").style.display = data.admin && !data.scoped ? "" : "none";
+    healthBanner();
+    promptsTable();
+    alertsList();
 
     const tiles = [
       ...SERIES.map(s => [s.label, fmt(t[s.key]), s.color]),
@@ -332,12 +436,13 @@
       tr.addEventListener("click", () => setAccount(account === tr.dataset.acct ? "" : tr.dataset.acct)));
   }
 
-  function miniBar(label, pct, resets) {
+  function miniBar(label, pct, resets, fc) {
     if (pct == null) return `<div class="mini"><span>${label}</span><div class="bar"></div><span>—</span></div>`;
     const left = until(resets);
-    return `<div class="mini" title="${left ? "resets in " + left : ""}"><span>${label}</span>
+    const warn = fc && fc.eta && fc.before_reset ? ` · limit in ${inMins(fc.eta)} at this pace` : "";
+    return `<div class="mini" title="${left ? "resets in " + left : ""}${warn}"><span>${label}</span>
       <div class="bar"><i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i></div>
-      <span style="color:${pctColor(pct)}">${pct.toFixed(0)}%</span></div>`;
+      <span style="color:${pctColor(pct)}">${pct.toFixed(0)}%${warn ? " ⚠" : ""}</span></div>`;
   }
 
   function accountLimits() {
@@ -346,8 +451,8 @@
       const none = L.five_hour_pct == null && L.seven_day_pct == null;
       return `<div class="card acct-card"><div class="top"><b data-acct="${esc(a.account)}">${esc(a.account)}</b>
           <span class="muted">${fmt(a.input_tokens)} in · ${fmt(a.output_tokens)} out</span></div>
-        ${miniBar("5h", L.five_hour_pct ?? null, L.five_hour_resets)}
-        ${miniBar("7d", L.seven_day_pct ?? null, L.seven_day_resets)}
+        ${miniBar("5h", L.five_hour_pct ?? null, L.five_hour_resets, (a.forecast || {}).five_hour)}
+        ${miniBar("7d", L.seven_day_pct ?? null, L.seven_day_resets, (a.forecast || {}).seven_day)}
         ${none ? `<div class="muted" style="margin-top:6px">No limit data. Pro/Max plans report it; Team and API accounts don't.</div>` : ""}
       </div>`;
     }).join("");
@@ -424,20 +529,65 @@
   function sessions() {
     const rows = data.sessions;
     if (!rows.length) { $("sessions").innerHTML = `<tr><td class="empty">No sessions in this window yet.</td></tr>`; return; }
-    $("sessions").innerHTML = `<thead><tr><th>Session</th><th>Reqs</th><th>In</th><th>Out</th><th>Cache</th><th>Ctx</th><th>Last seen</th></tr></thead><tbody>` +
+    $("sessions").innerHTML = `<thead><tr><th>Session</th><th>Reqs</th><th>In</th><th>Out</th><th title="share of input served from cache">Cached</th><th>Ctx</th><th>Last seen</th></tr></thead><tbody>` +
       rows.map(s => {
         const title = s.name || s.project || s.session_id.slice(0, 8);
         const sub = [s.name ? s.project : null, s.model, multi() && !account ? s.account : null]
           .filter(Boolean).join(" · ");
         const ctx = s.ctx_used_pct == null ? "—" : `<span style="color:${pctColor(s.ctx_used_pct)}">${Math.round(s.ctx_used_pct)}%</span>`;
+        const tip = (s.hints || []).length
+          ? `<span class="tipbadge" title="${esc(s.hints.map(h => h.text).join("\n\n"))}">tip</span>` : "";
+        const cr = s.cache_ratio == null ? "—"
+          : `<span style="color:${s.cache_ratio >= 80 ? "var(--green)" : s.cache_ratio >= 50 ? "var(--yellow)" : "var(--red)"}">${Math.round(s.cache_ratio)}%</span>`;
         return `<tr class="click ${selected === s.session_id ? "sel" : ""}" data-sid="${esc(s.session_id)}">
-          <td class="name">${esc(title)}<small>${esc(sub)}</small></td>
+          <td class="name">${esc(title)}${tip}<small>${esc(sub)}</small></td>
           <td>${fmt(s.requests)}</td><td>${fmt(s.input_tokens)}</td><td>${fmt(s.output_tokens)}</td>
-          <td>${fmt(s.cache_read_tokens + s.cache_creation_tokens)}</td><td>${ctx}</td>
+          <td>${cr}</td><td>${ctx}</td>
           <td>${ago(s.last_seen)}</td></tr>`;
       }).join("") + `</tbody>`;
     $("sessions").querySelectorAll("tr[data-sid]").forEach(tr =>
       tr.addEventListener("click", () => loadDetail(tr.dataset.sid, true)));
+  }
+
+  function healthBanner() {
+    let dismissed = {};
+    try { dismissed = JSON.parse(store.get("dismissed") || "{}"); } catch { }
+    const now = Date.now() / 1000;
+    const issues = (data.health || []).filter(i => !(dismissed[i.key] && now - dismissed[i.key] < 7 * 86400))
+      .filter(i => !account || !i.account || i.account === account);  // viewing one account: its issues
+    $("health").innerHTML = issues.map(i => `<div class="issue ${i.level}">
+        <div><b>${esc(i.title)}</b><span class="muted" style="font-size:13px;color:var(--sub)">${esc(i.text)}</span></div>
+        <button class="x" data-dismiss="${esc(i.key)}" title="Hide for a week" aria-label="Dismiss">&times;</button></div>`).join("");
+    $("health").querySelectorAll("[data-dismiss]").forEach(b => b.addEventListener("click", () => {
+      dismissed[b.dataset.dismiss] = now; store.set("dismissed", JSON.stringify(dismissed)); healthBanner();
+    }));
+  }
+
+  function promptsTable() {
+    const rows = data.top_prompts || [];
+    if (!rows.length) { $("prompts").innerHTML = `<tr><td class="empty">No prompts in this range yet.</td></tr>`; return; }
+    $("prompts").innerHTML = `<thead><tr><th>Prompt</th><th>Reqs</th><th>In</th><th>Out</th><th>Cost</th></tr></thead><tbody>` +
+      rows.map(r => {
+        const where = r.session_name || r.project || (r.session_id || "").slice(0, 8);
+        const when = new Date(r.first_ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+        const extra = [where, r.prompt_length ? `${fmt(r.prompt_length)} chars` : null,
+                       multi() && !account ? r.account : null].filter(Boolean).join(" · ");
+        const fresh = (r.input_tokens || 0) + (r.cache_creation_tokens || 0);
+        return `<tr class="click" data-sid="${esc(r.session_id || "")}" title="${fmt(r.cache_read_tokens)} cached tokens re-read">
+          <td class="name">${esc(when)}<small>${esc(extra)}</small></td>
+          <td>${fmt(r.requests)}</td><td>${fmt(fresh)}</td><td>${fmt(r.output_tokens)}</td><td>${usd(r.cost_usd)}</td></tr>`;
+      }).join("") + `</tbody>`;
+    $("prompts").querySelectorAll("tr[data-sid]").forEach(tr => tr.addEventListener("click", () => {
+      if (tr.dataset.sid) loadDetail(tr.dataset.sid, true);
+    }));
+  }
+
+  function alertsList() {
+    const rows = data.alerts || [];
+    $("alerts").innerHTML = rows.length ? rows.map(a => `<li><b>${esc(a.title)}</b>
+        <span class="muted"> · ${ago(a.ts)}</span><br><span style="color:var(--sub)">${esc(a.message || "")}</span></li>`).join("")
+      : `<li class="muted">No alerts yet. You'll get one when a limit passes ${data.admin ? `the thresholds in <a href="#" id="alertsSet" style="color:var(--lav)">Settings</a>` : "its thresholds"}.</li>`;
+    if ($("alertsSet")) $("alertsSet").addEventListener("click", (e) => { e.preventDefault(); modal.open(); showSettings("alerts"); });
   }
 
   function models() {
@@ -454,6 +604,9 @@
       const d = await api(`/api/sessions/${encodeURIComponent(sid)}`);
       const s = d.session || {};
       $("detailTitle").textContent = `Requests · ${s.name || s.project || sid.slice(0, 8)}`;
+      const row = (data && data.sessions || []).find(x => x.session_id === sid);
+      $("detailHints").innerHTML = row && row.hints && row.hints.length
+        ? `<div class="hints">${row.hints.map(h => `<p>${esc(h.text)}</p>`).join("")}</div>` : "";
       $("requests").innerHTML = d.requests.length
         ? `<thead><tr><th>Time</th><th>Model</th><th>In</th><th>Out</th><th>Cache read</th><th>Cache write</th><th>Duration</th><th>Source</th></tr></thead><tbody>` +
           d.requests.map(r => `<tr><td>${new Date(r.ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</td>
@@ -526,6 +679,9 @@
         : u.no_releases ? `<div class="newver"><span class="muted">No releases have been published yet.</span></div>`
         : u.last_check ? `<div class="newver"><span style="color:var(--green)">You're up to date.</span></div>` : ""}
       ${u.can_apply ? "" : `<div class="warn" style="margin-top:12px">${esc(u.reason)}</div>`}
+      ${u.can_apply && u.previous_version && !u.pending ? `<div class="newver"><span>The previous version, <b>${esc(u.previous_version)}</b>, is kept in case this one misbehaves.</span>
+          <button class="btn" id="uBack">Roll back to ${esc(u.previous_version)}</button></div>` : ""}
+      ${u.skipped ? `<p class="muted">Automatic updates skip ${esc(u.skipped)} because you rolled back from it. “Update now” still installs it.</p>` : ""}
       <div class="sect"><h4>Install updates automatically</h4>
         ${modes.map(([v, label, hint]) => `
           <label class="radio"><input type="radio" name="umode" value="${v}" ${u.mode === v ? "checked" : ""} ${!u.can_apply && v !== "off" ? "disabled" : ""}>
@@ -549,6 +705,28 @@
     });
     $("uDone").addEventListener("click", modal.close);
     if ($("uApply")) $("uApply").addEventListener("click", applyUpdate);
+    if ($("uBack")) $("uBack").addEventListener("click", async () => {
+      if (!confirm(`Go back to ${u.previous_version}? The server restarts, and automatic updates skip ${u.version} afterwards.`)) return;
+      $("uBack").disabled = true; $("uBack").textContent = "Rolling back…";
+      await restartAndReload(() => send("POST", "/api/admin/updates/rollback", {}),
+                             (m) => showUpdates(m, true));
+    });
+  }
+
+  async function restartAndReload(action, onError) {
+    let before = null;
+    try { before = (await (await fetch("/healthz", { cache: "no-store" })).json()).started; } catch { }
+    try { await action(); } catch (e) { onError(e.message); return; }
+    const t0 = Date.now();
+    const poll = async () => {
+      if (Date.now() - t0 > 90000) { onError("The server didn't come back within 90 seconds. Check data/server.log."); return; }
+      try {
+        const h = await (await fetch("/healthz", { cache: "no-store" })).json();
+        if (before && h.started !== before) { location.reload(); return; }
+      } catch { }
+      setTimeout(poll, 1500);
+    };
+    setTimeout(poll, 1500);
   }
 
   async function applyUpdate() {
@@ -736,12 +914,222 @@
     $("rDone").addEventListener("click", modal.close);
   }
 
+  // ---------------------------------------------------------------- settings
+  let settingsTab = "alerts";
+  $("setBtn").addEventListener("click", () => { modal.open(); showSettings(); });
+  const fmtBytes = (n) => n >= 1 << 30 ? (n / (1 << 30)).toFixed(1) + " GB" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB"
+                         : n >= 1024 ? Math.round(n / 1024) + " KB" : (n || 0) + " B";
+  const parseList = (s) => String(s).split(/[,\s]+/).filter(Boolean).map(Number);
+
+  async function downloadFile(path, fallback) {
+    const r = await fetch(path, { headers, cache: "no-store" });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    const name = (/filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "") || [])[1] || fallback;
+    const url = URL.createObjectURL(await r.blob());
+    const a = Object.assign(document.createElement("a"), { href: url, download: name });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  async function showSettings(tab, flash, flashErr) {
+    if (tab) settingsTab = tab;
+    $("mTitle").textContent = "Settings";
+    let S;
+    try { S = await send("GET", "/api/admin/settings"); }
+    catch (e) { $("mBody").innerHTML = `<div class="warn">${esc(e.message)}</div>`; return; }
+    const tabs = [["alerts", "Alerts"], ["statusline", "Status line"], ["data", "Data"], ["server", "Server"], ["phone", "Phone"]];
+    $("mBody").innerHTML = `${flash ? `<div class="${flashErr ? "warn" : "ok-line"}">${esc(flash)}</div>` : ""}
+      <div class="tabs-bar">${tabs.map(([k, l]) => `<button data-tab="${k}" class="${k === settingsTab ? "on" : ""}">${l}</button>`).join("")}</div>
+      <div id="tabBody"></div>`;
+    $("mBody").querySelectorAll("[data-tab]").forEach(b => b.addEventListener("click", () => showSettings(b.dataset.tab)));
+    ({ alerts: tabAlerts, statusline: tabStatusline, data: tabData, server: tabServer, phone: tabPhone })[settingsTab](S, S.config);
+  }
+
+  async function saveSettings(patch, msg) {
+    try { await send("POST", "/api/admin/settings", patch); showSettings(null, msg || "Saved."); }
+    catch (e) { showSettings(null, e.message, true); }
+  }
+
+  function tabAlerts(S, C) {
+    const A = C.alerts;
+    const notif = { windows: "Windows notifications", macos: "macOS notifications", linux: "desktop notifications" }[S.notifier];
+    $("tabBody").innerHTML = `
+      <label class="chk"><input type="checkbox" id="aOn" ${A.enabled ? "checked" : ""}> Alert me about plan limits</label>
+      <div class="frow"><label for="a5">5-hour limit at</label><input type="text" id="a5" value="${A.five_hour.join(", ")}"><span class="muted">%, comma-separated</span></div>
+      <div class="frow"><label for="a7">7-day limit at</label><input type="text" id="a7" value="${A.seven_day.join(", ")}"><span class="muted">%</span></div>
+      <div class="frow"><label class="chk"><input type="checkbox" id="aFc" ${A.forecast ? "checked" : ""}> Warn when the current pace hits the 5-hour limit within</label>
+        <input type="number" id="aFm" min="5" max="240" value="${A.forecast_minutes}" style="width:70px"><span class="muted">minutes</span></div>
+      <label class="chk"><input type="checkbox" id="aReset" ${A.on_reset ? "checked" : ""}> Tell me when a window I was warned about resets</label><br>
+      <label class="chk" style="margin-top:6px"><input type="checkbox" id="aDesk" ${A.desktop ? "checked" : ""} ${notif ? "" : "disabled"}>
+        ${notif ? `Show ${notif}` : "Desktop notifications aren't available on this system"}</label>
+      <div class="frow" style="margin-top:14px"><button class="btn primary" id="aSave">Save</button>
+        <button class="btn" id="aTest" ${notif ? "" : "disabled"}>Send a test notification</button><span class="muted" id="aRes"></span></div>
+      <p class="muted">Alerts also appear on the dashboard. Each threshold fires once per window, per account.</p>`;
+    $("aSave").addEventListener("click", () => saveSettings({ alerts: {
+      enabled: $("aOn").checked, desktop: $("aDesk").checked, on_reset: $("aReset").checked, forecast: $("aFc").checked,
+      forecast_minutes: +$("aFm").value, five_hour: parseList($("a5").value), seven_day: parseList($("a7").value) } }));
+    $("aTest").addEventListener("click", async () => {
+      $("aTest").disabled = true; $("aRes").textContent = "Sending…";
+      try { const r = await send("POST", "/api/admin/alerts/test", {});
+            $("aRes").textContent = r.ok ? `Sent (${r.method}). Check the corner of your screen.` : `Didn't work: ${r.error}`; }
+      catch (e) { $("aRes").textContent = e.message; }
+      $("aTest").disabled = false;
+    });
+  }
+
+  const SEGMENTS = [["account", "Account name"], ["model", "Model"], ["context", "Context %"], ["hint", "/compact hint at 80% context"],
+                    ["five_hour", "5-hour limit"], ["eta", "Time-to-limit warning"], ["seven_day", "7-day limit"],
+                    ["last", "Last request's tokens"], ["cost", "Session cost (API estimate)"]];
+  function previewLine(seg, compact) {
+    const parts = [];
+    let head = seg.model ? "Opus" : "";
+    if (seg.account) head = `[work]${compact || !head ? "" : " "}` + head;
+    if (head) parts.push(head);
+    if (seg.context) parts.push((compact ? "" : "ctx ") + "84%" + (seg.hint ? " /compact?" : ""));
+    if (seg.five_hour) parts.push((compact ? "5h" : "5h ") + "72%" + (compact ? "" : " ↻1h20m") + (seg.eta ? (compact ? "⚠35m" : " ⚠35m") : ""));
+    if (seg.seven_day) parts.push((compact ? "7d" : "7d ") + "41%" + (compact ? "" : " ↻3d4h"));
+    if (seg.last && !compact) parts.push("last ↑1.2k+48.0kc ↓850");
+    if (seg.cost) parts.push("$3.12");
+    return parts.join(compact ? " " : " │ ") || "(empty)";
+  }
+  function tabStatusline(S, C) {
+    const L = C.statusline;
+    $("tabBody").innerHTML = `
+      <p class="muted" style="margin-top:0">What Claude Code's status line shows, on every computer connected to this server. Changes apply within a few seconds.</p>
+      <div class="grid-chk">${SEGMENTS.map(([k, l]) => `<label class="chk"><input type="checkbox" data-seg="${k}" ${L.segments[k] ? "checked" : ""}> ${l}</label>`).join("")}</div>
+      <label class="chk" style="margin-top:10px"><input type="checkbox" id="slCompact" ${L.compact ? "checked" : ""}> Compact, for narrow terminals</label>
+      <div class="preview" id="slPrev"></div>
+      <div class="frow" style="margin-top:12px"><button class="btn primary" id="slSave">Save</button></div>`;
+    const read = () => { const seg = {}; $("tabBody").querySelectorAll("[data-seg]").forEach(c => seg[c.dataset.seg] = c.checked);
+                         return { segments: seg, compact: $("slCompact").checked }; };
+    const upd = () => { const v = read(); $("slPrev").textContent = previewLine(v.segments, v.compact); };
+    $("tabBody").querySelectorAll("input").forEach(i => i.addEventListener("change", upd));
+    upd();
+    $("slSave").addEventListener("click", () => saveSettings({ statusline: read() }));
+  }
+
+  function tabData(S, C) {
+    const D = C.data, db = S.db;
+    const keep = [30, 90, 180, 365, 730];
+    if (!keep.includes(S.retention_effective)) keep.push(S.retention_effective);
+    $("tabBody").innerHTML = `
+      <dl class="kv"><dt>Database</dt><dd>${fmtBytes(db.size)} · ${fmt(db.requests)} requests${db.oldest ? ` since ${new Date(db.oldest * 1000).toLocaleDateString()}` : ""}</dd></dl>
+      <div class="frow"><label for="dRet">Keep history for</label><select id="dRet">${keep.sort((a, b) => a - b).map(d =>
+        `<option value="${d}" ${d === S.retention_effective ? "selected" : ""}>${d >= 365 ? (d / 365) + (d === 365 ? " year" : " years") : d + " days"}</option>`).join("")}</select></div>
+      <div class="frow"><label class="chk"><input type="checkbox" id="dAuto" ${D.auto_backup ? "checked" : ""}> Weekly automatic backup, keep the last</label>
+        <input type="number" id="dKeep" min="1" max="20" value="${D.backups_keep}" style="width:64px"></div>
+      <div class="frow"><button class="btn primary" id="dSave">Save</button></div>
+      <div class="sect"><h4>Backups</h4>
+        <div class="frow"><button class="btn" id="dDown">Download a backup</button><button class="btn" id="dSnap">Save one on this computer</button>
+          <label class="btn" for="dFile">Restore from a file…</label><input type="file" id="dFile" accept=".zip,application/zip" hidden></div>
+        ${S.backups.length ? S.backups.map(b => `<div class="m-row"><div class="name">${esc(b.name)}<small>${fmtBytes(b.size)} · ${ago(b.created)}</small></div>
+          <div class="row-actions"><button class="btn small" data-bdl="${esc(b.name)}">Download</button>
+          <button class="btn small danger" data-brs="${esc(b.name)}">Restore</button></div></div>`).join("")
+          : `<p class="muted">No backups on this computer yet.</p>`}
+        <p class="muted">A backup holds your history, keys and settings. Restoring replaces them, and the current state is saved as a backup first.</p></div>`;
+    $("dSave").addEventListener("click", () => saveSettings({ data: { retention_days: +$("dRet").value,
+      auto_backup: $("dAuto").checked, backups_keep: +$("dKeep").value } }));
+    $("dDown").addEventListener("click", () => downloadFile("/api/admin/backup.zip", "claude-io-meter-backup.zip")
+      .catch(e => showSettings(null, e.message, true)));
+    $("dSnap").addEventListener("click", async () => {
+      try { const r = await send("POST", "/api/admin/backups", {}); showSettings(null, `Saved ${r.created}.`); }
+      catch (e) { showSettings(null, e.message, true); }
+    });
+    $("tabBody").querySelectorAll("[data-bdl]").forEach(b => b.addEventListener("click", () =>
+      downloadFile(`/api/admin/backups/${encodeURIComponent(b.dataset.bdl)}`, b.dataset.bdl).catch(e => showSettings(null, e.message, true))));
+    const restored = (r) => showSettings(null, `Restored a backup from ${r.created ? new Date(r.created * 1000).toLocaleString() : "?"} (${fmt(r.requests)} requests).`);
+    $("tabBody").querySelectorAll("[data-brs]").forEach(b => b.addEventListener("click", async () => {
+      if (!confirm(`Restore ${b.dataset.brs}? Your current history, keys and settings are replaced (a copy is saved first).`)) return;
+      try { restored(await send("POST", "/api/admin/restore", { name: b.dataset.brs })); } catch (e) { showSettings(null, e.message, true); }
+    }));
+    $("dFile").addEventListener("change", async () => {
+      const f = $("dFile").files[0]; if (!f) return;
+      if (!confirm(`Restore ${f.name}? Your current history, keys and settings are replaced (a copy is saved first).`)) return;
+      try {
+        const r = await fetch("/api/admin/restore", { method: "POST", body: f, headers: { ...headers, "Content-Type": "application/zip" } });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        restored(j);
+      } catch (e) { showSettings(null, e.message, true); }
+    });
+  }
+
+  function tabServer(S, C) {
+    $("tabBody").innerHTML = `
+      <dl class="kv"><dt>Version</dt><dd>${esc(S.version)}</dd><dt>Install type</dt><dd>${esc(S.kind)}</dd></dl>
+      ${S.port_editable ? `<div class="frow"><label for="sPort">Port</label><input type="number" id="sPort" min="1024" max="65535" value="${S.port}">
+          <button class="btn" id="sPortGo">Change port</button></div>
+        <p class="muted">The server restarts on the new port, and the Claude Code profiles connected on this computer move with it.
+          Profiles on other computers need a fresh setup command from Accounts.</p>`
+        : `<div class="frow"><label>Port</label><span>${S.port}</span></div>
+        <p class="muted">Change it where the server is started: <code>--port</code> or <code>IOMETER_PORT</code>.</p>`}
+      ${S.tray.available ? `<label class="chk"><input type="checkbox" id="sTray" ${S.tray.enabled ? "checked" : ""}> Show the tray icon next to the clock</label>` : ""}
+      <div class="frow"><label for="sQuiet">Flag accounts quiet for</label><input type="number" id="sQuiet" min="1" max="60" value="${C.health.quiet_days}" style="width:70px"><span class="muted">days</span></div>
+      <div class="frow"><button class="btn primary" id="sSave">Save</button></div>`;
+    $("sSave").addEventListener("click", () => {
+      const patch = { health: { quiet_days: +$("sQuiet").value } };
+      if ($("sTray")) patch.tray = { enabled: $("sTray").checked };
+      saveSettings(patch);
+    });
+    if ($("sPortGo")) $("sPortGo").addEventListener("click", async () => {
+      const port = +$("sPort").value;
+      if (!confirm(`Move the server to port ${port}? It restarts, and this page reopens at the new address.`)) return;
+      try {
+        const r = await send("POST", "/api/admin/settings/port", { port });
+        $("tabBody").innerHTML = `<p>Restarting on port ${port}…</p>`;
+        store.set("token", token);
+        setTimeout(() => { location.href = r.url; }, 4000);
+      } catch (e) { showSettings(null, e.message, true); }
+    });
+  }
+
+  function tabPhone(S, C) {
+    const key = (/#token=([^&]+)/.exec(S.dashboard_url) || [])[1] || "";
+    $("tabBody").innerHTML = `
+      <p style="margin-top:0">Put the dashboard on your phone's home screen. It opens like an app, already signed in.</p>
+      <h4 style="margin:12px 0 6px;font-size:13px">With Tailscale (private, works anywhere)</h4>
+      <ol style="padding-left:20px;margin:0">
+        <li>Install Tailscale on this computer and on your phone, signed in to the same account.</li>
+        <li>On this computer, run this once (the first time, Tailscale asks you to turn on HTTPS):<div id="pCmd" style="margin:6px 0"></div></li>
+        <li>On the phone, open the <code>https://…ts.net</code> address it shows, with your key added at the end:<div id="pKey" style="margin:6px 0"></div></li>
+        <li>iPhone: Share → <b>Add to Home Screen</b>. Android: ⋮ → <b>Install app</b>.</li>
+      </ol>
+      <p class="muted">Only your own devices can reach it, over HTTPS. Requests that come through Tailscale can't use "Set up on this computer".</p>
+      <div class="sect"><h4>This device</h4>
+        <button class="btn" id="pForget">Forget the key on this device</button></div>`;
+    cmdBlock($("pCmd"), `tailscale serve --bg ${S.port}`);
+    cmdBlock($("pKey"), key ? `/#token=${key}` : "(no key needed: the server has none)");
+    $("pForget").addEventListener("click", () => { store.set("token", null); showSettings(null, "This device won't remember the key after you close the page."); });
+  }
+
+  // ---------------------------------------------------------------- range and export
+  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  function applyCustom() {
+    const f = $("dFrom").value, to = $("dTo").value;
+    if (!f || !to) return;
+    const from = new Date(f + "T00:00:00").getTime() / 1000, end = new Date(to + "T23:59:59").getTime() / 1000;
+    if (end <= from) return;
+    customRange = { from, to: Math.min(end, Date.now() / 1000) };
+    load();
+  }
+  $("dFrom").addEventListener("change", applyCustom);
+  $("dTo").addEventListener("change", applyCustom);
   $("range").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
-    hours = +b.dataset.h;
     $("range").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b));
+    if (b.dataset.h === "custom") {
+      $("daterange").style.display = "inline-flex";
+      if (!$("dFrom").value) { const now = new Date(); $("dTo").value = ymd(now); $("dFrom").value = ymd(new Date(now - 6 * 86400e3)); }
+      applyCustom();
+      return;
+    }
+    $("daterange").style.display = "none";
+    customRange = null;
+    hours = +b.dataset.h;
     load();
   });
+  $("csvBtn").addEventListener("click", () => downloadFile(`/api/export.csv?${rangeQuery()}`, "claude-io-meter.csv")
+    .catch(e => { $("err").textContent = e.message; $("err").style.display = "block"; }));
   $("withCache").addEventListener("change", () => data && chart());
   $("acct").addEventListener("change", (e) => setAccount(e.target.value));
   addEventListener("resize", () => data && chart());

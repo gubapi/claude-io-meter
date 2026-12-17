@@ -30,6 +30,10 @@ Only then is it swapped in:
               and the server restarts itself.
     git/docker   not updated in place: use git pull or rebuild the image.
                  Checking still works, so the dashboard can tell you.
+
+Rollback: before every update the current app folder is kept as app.previous.
+"Roll back" copies it back and restarts, and the release it came from is then
+skipped by automatic updates (Update now still installs it on request).
 """
 from __future__ import annotations
 
@@ -203,8 +207,14 @@ class Updater:
             "available": bool(latest and is_newer(latest.get("version"), self.version)),
             "no_releases": bool(st.get("no_releases")), "busy": self.busy,
             "pending": st.get("pending"), "last_result": st.get("last_result"),
-            "check_error": st.get("check_error"),
+            "check_error": st.get("check_error"), "skipped": st.get("skip"),
+            "previous_version": self.previous_version(),
         }
+
+    def previous_version(self):
+        prev = self.root / "app.previous"
+        v = _read_text(prev / "VERSION") if (prev / "server.py").is_file() else ""
+        return v or None
 
     # ------------------------------------------------------------------ GitHub
     def _get(self, url, etag=None, accept="application/vnd.github+json", timeout=20):
@@ -262,6 +272,8 @@ class Updater:
                 raise UpdateError("no release to install; check for updates first")
             if not is_newer(tag, self.version):
                 raise UpdateError(f"{tag} isn't newer than the installed {self.version}")
+            if self.state().get("skip") == tag:
+                self._save(skip=None)  # asked for explicitly
             top = self._stage(tag)
             self._smoke_test(top / "app")
             if self.kind == "windows":
@@ -333,11 +345,7 @@ class Updater:
             raise UpdateError(f"the new version failed its self-test: {tail[0][:200]}")
 
     def _apply_files(self, top: Path, tag: str) -> None:
-        backup = self.root / "app.previous"
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-        shutil.copytree(self.app, backup, ignore=shutil.ignore_patterns(
-            "__pycache__", "*.db", "*.db-*", "accounts.json", "*.log"))
+        self._keep_previous()
         for item in (top / "app").iterdir():
             dest = self.app / item.name
             if item.is_dir():
@@ -351,7 +359,15 @@ class Updater:
         if self._restart:
             self._restart()
 
+    def _keep_previous(self) -> None:
+        backup = self.root / "app.previous"
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        shutil.copytree(self.app, backup, ignore=shutil.ignore_patterns(
+            "__pycache__", "*.db", "*.db-*", "accounts.json", "*.log"))
+
     def _apply_windows(self, top: Path, tag: str) -> None:
+        self._keep_previous()
         q = lambda p: "'" + str(p).replace("'", "''") + "'"
         log = self.data / "update.log"
         script = (f"& {q(top / 'install' / 'install.ps1')} -SourceDir {q(top)} -Update "
@@ -362,6 +378,41 @@ class Updater:
                           "-WindowStyle", "Hidden", "-Command", script],
                          cwd=str(self.data), creationflags=flags, close_fds=True)
         self._log(f"installer started for {tag}; it will restart the server")
+
+    def rollback(self) -> dict:
+        """Put app.previous back in place and restart."""
+        if not self.can_apply:
+            raise UpdateError(self.reason or "rollback isn't available here")
+        prev = self.root / "app.previous"
+        old = self.previous_version()
+        if not old:
+            raise UpdateError("there's no previous version to go back to")
+        with self._lock:
+            if self.busy:
+                raise UpdateError("an update is running")
+            self.busy = True
+        current = self.version
+        try:
+            self._smoke_test(prev)
+            for item in prev.iterdir():
+                dest = self.app / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, dest)
+            shutil.rmtree(prev, ignore_errors=True)
+        except Exception as e:
+            self.busy = False
+            raise UpdateError(f"couldn't roll back: {e}") from e
+        skip = "v" + current if parse_version(current) else None
+        self._save(skip=skip, pending=None, failed=None,
+                   last_result={"ok": True, "rolled_back": True, "from": current, "version": old,
+                                "at": time.time()})
+        self._log(f"rolled back from {current} to {old}; restarting")
+        self.busy = False
+        if self._restart:
+            self._restart()
+        return {"ok": True, "from": current, "to": old, "skipped": skip}
 
     # ------------------------------------------------------------------ schedule
     def tick(self) -> None:
@@ -375,7 +426,7 @@ class Updater:
             return
         res = self.check()
         tag = (res.get("latest") or {}).get("tag")
-        if res.get("available") and tag and tag != st.get("failed"):
+        if res.get("available") and tag and tag not in (st.get("failed"), st.get("skip")):
             self._log(f"installing {tag}")
             self.apply(tag)
 

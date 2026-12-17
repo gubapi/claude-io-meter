@@ -17,17 +17,27 @@ Settings come from, in order of precedence:
     a JSON config file   {"url": ..., "token": ..., "account": ...}
                          default: ../data/client.json next to this script
 
+Which segments show (and a compact mode) is set in the dashboard: the server
+sends those preferences, plus a forecast of when the 5-hour limit will be hit,
+in its reply. They're cached next to the config file and used on the next
+redraw, so the status line never waits for the network.
+
 Other environment variables:
     IOMETER_TIMEOUT  forward timeout in seconds (default 0.4)
     IOMETER_DISABLE  set to 1 to render only, without forwarding
     NO_COLOR         set to disable ANSI colours
 """
+import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+DEFAULT_SEGMENTS = {"account": True, "model": True, "context": True, "five_hour": True,
+                    "seven_day": True, "eta": True, "last": True, "cost": False, "hint": True}
 
 TIMEOUT = float(os.environ.get("IOMETER_TIMEOUT", "0.4"))
 COLOR = not os.environ.get("NO_COLOR")
@@ -123,44 +133,103 @@ def load_settings(argv):
     def pick(key, env):
         return cli.get(key) or os.environ.get(env) or cfg.get(key) or None
 
-    return {
-        "url": (pick("url", "IOMETER_URL") or "http://127.0.0.1:8787").rstrip("/"),
-        "token": pick("token", "IOMETER_TOKEN") or "",
-        "account": pick("account", "IOMETER_ACCOUNT"),
-    }
+    url = (pick("url", "IOMETER_URL") or "http://127.0.0.1:8787").rstrip("/")
+    account = pick("account", "IOMETER_ACCOUNT")
+    if path:
+        cache = Path(path).with_suffix(".cache.json")
+    else:
+        key = hashlib.sha1(f"{url}|{account}".encode()).hexdigest()[:12]
+        cache = Path(tempfile.gettempdir()) / f"claude-io-meter-{key}.json"
+    return {"url": url, "token": pick("token", "IOMETER_TOKEN") or "", "account": account,
+            "cache": cache}
+
+
+def read_cache(settings):
+    try:
+        c = json.loads(settings["cache"].read_text(encoding="utf-8"))
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def write_cache(settings, reply):
+    try:
+        tmp = settings["cache"].with_name(settings["cache"].name + ".tmp")
+        tmp.write_text(json.dumps({"at": time.time(), "prefs": reply.get("prefs"),
+                                   "forecast": reply.get("forecast")}), encoding="utf-8")
+        os.replace(tmp, settings["cache"])
+    except (OSError, KeyError, TypeError):
+        pass
 
 
 # ---------------------------------------------------------------------------
 # output
 # ---------------------------------------------------------------------------
-def render(p, account=None):
-    sep = paint(" │ ", "dim")
-    head = paint(g(p, "model", "display_name") or g(p, "model", "id") or "claude", "text")
-    if account:
-        head = paint(f"[{account}] ", "mauve") + head
-    parts = [head]
+def eta_text(forecast, resets_at, now=None):
+    """'25m' / '1h40m' until the 5-hour limit at the current pace, if before the reset."""
+    now = now or time.time()
+    if not isinstance(forecast, dict) or not forecast.get("before_reset") or not forecast.get("eta"):
+        return ""
+    if resets_at and forecast.get("resets_at") and abs(forecast["resets_at"] - resets_at) > 300:
+        return ""  # forecast is for an older window
+    secs = int(forecast["eta"] - now)
+    if secs <= 0 or secs > 5 * 3600:
+        return ""
+    h, m = divmod(secs // 60, 60)
+    return f"{h}h{m:02d}m" if h else f"{max(m, 1)}m"
+
+
+def render(p, account=None, prefs=None, forecast=None):
+    prefs = prefs if isinstance(prefs, dict) else {}
+    seg = {**DEFAULT_SEGMENTS, **(prefs.get("segments") or {})}
+    compact = bool(prefs.get("compact"))
+    sep = paint(" │ " if not compact else " ", "dim")
+    parts = []
+
+    head = ""
+    if seg["model"]:
+        name = g(p, "model", "display_name") or g(p, "model", "id") or "claude"
+        head = paint(name.split()[0] if compact else name, "text")
+    if seg["account"] and account:
+        head = paint(f"[{account}]" + ("" if compact or not head else " "), "mauve") + head
+    if head:
+        parts.append(head)
 
     ctx = num(g(p, "context_window", "used_percentage"))
-    if ctx is not None:
-        parts.append(paint("ctx ", "dim") + pct(ctx))
+    if seg["context"] and ctx is not None:
+        hint = paint(" /compact?", "yellow") if seg["hint"] and ctx >= 80 else ""
+        parts.append((paint("ctx ", "dim") if not compact else "") + pct(ctx) + hint)
 
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         used = num(g(p, "rate_limits", key, "used_percentage"))
-        if used is not None:
-            left = until(g(p, "rate_limits", key, "resets_at"))
-            parts.append(paint(f"{label} ", "dim") + pct(used)
-                         + (paint(f" ↻{left}", "dim") if left else ""))
+        if not seg[key] or used is None:
+            continue
+        resets = g(p, "rate_limits", key, "resets_at")
+        text = paint(label + ("" if compact else " "), "dim") + pct(used)
+        if not compact:
+            left = until(resets)
+            text += paint(f" ↻{left}", "dim") if left else ""
+        if key == "five_hour" and seg["eta"]:
+            eta = eta_text(forecast, num(resets))
+            if eta:
+                text += paint(f" ⚠{eta}" if not compact else f"⚠{eta}", "red")
+        parts.append(text)
 
-    cu = g(p, "context_window", "current_usage") or {}
-    fresh_in = num(cu.get("input_tokens")) or 0
-    cached_in = (num(cu.get("cache_read_input_tokens")) or 0) + \
-                (num(cu.get("cache_creation_input_tokens")) or 0)
-    out = num(cu.get("output_tokens")) or 0
-    if fresh_in or cached_in or out:
-        parts.append(paint("last ", "dim")
-                     + paint(f"↑{tok(fresh_in)}", "blue")
-                     + paint(f"+{tok(cached_in)}c", "dim")
-                     + " " + paint(f"↓{tok(out)}", "peach"))
+    if seg["last"] and not compact:
+        cu = g(p, "context_window", "current_usage") or {}
+        fresh_in = num(cu.get("input_tokens")) or 0
+        cached_in = (num(cu.get("cache_read_input_tokens")) or 0) + \
+                    (num(cu.get("cache_creation_input_tokens")) or 0)
+        out = num(cu.get("output_tokens")) or 0
+        if fresh_in or cached_in or out:
+            parts.append(paint("last ", "dim")
+                         + paint(f"↑{tok(fresh_in)}", "blue")
+                         + paint(f"+{tok(cached_in)}c", "dim")
+                         + " " + paint(f"↓{tok(out)}", "peach"))
+
+    cost = num(g(p, "cost", "total_cost_usd"))
+    if seg["cost"] and cost is not None:
+        parts.append(paint(f"${cost:.2f}", "green"))
     return sep.join(parts)
 
 
@@ -196,8 +265,15 @@ def forward(p, settings):
     try:
         with opener.open(req, timeout=TIMEOUT) as r:
             server_version = r.headers.get("X-IOMeter-Version")
+            body = r.read(65536)
     except Exception:
         return  # never break the status line over telemetry
+    try:
+        reply = json.loads(body or b"{}")
+        if isinstance(reply, dict) and ("prefs" in reply or "forecast" in reply):
+            write_cache(settings, reply)
+    except ValueError:
+        pass
     try:
         follow_server(settings, server_version, opener)
     except Exception:
@@ -250,7 +326,10 @@ def main():
     except (json.JSONDecodeError, AttributeError):
         print("io-meter: unreadable status line input")
         return
-    print(render(p, settings["account"]), flush=True)
+    cache = read_cache(settings)
+    fresh = time.time() - (cache.get("at") or 0) < 900  # a forecast older than 15 min is stale
+    print(render(p, settings["account"], cache.get("prefs"),
+                 cache.get("forecast") if fresh else None), flush=True)
     if os.environ.get("IOMETER_DISABLE") != "1":
         forward(p, settings)
 

@@ -15,7 +15,7 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 [![Latest release](https://img.shields.io/github/v/release/gubapi/claude-io-meter?style=flat-square&color=fab387&label=release)](https://github.com/gubapi/claude-io-meter/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/gubapi/claude-io-meter/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/gubapi/claude-io-meter/actions/workflows/ci.yml)
 
-<img src="docs/dashboard.png" alt="Dashboard with two accounts: per-account rate limits, token tiles, hourly chart, sessions and models" width="900">
+<img src="docs/dashboard.png" alt="Dashboard with three accounts: a health warning, per-account limits with a pace warning, token tiles, hourly chart, most expensive prompts and alerts" width="900">
 
 </div>
 
@@ -27,6 +27,10 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 - [Install on Windows](#install-on-windows)
 - [Uninstall](#uninstall)
 - [Multiple accounts](#multiple-accounts)
+- [Alerts and forecasts](#alerts-and-forecasts)
+- [Finding what costs the most](#finding-what-costs-the-most)
+- [Settings, backups and export](#settings-backups-and-export)
+- [On your phone](#on-your-phone)
 - [Automatic updates](#automatic-updates)
 - [macOS, Linux and Docker](#macos-linux-and-docker)
 - [How it works](#how-it-works)
@@ -47,6 +51,15 @@ stores everything in a local SQLite file, and installs on Windows with one line.
   ```
   [work] Opus │ ctx 34% │ 5h 23% ↻2h10m │ 7d 41% ↻3d11h │ last ↑1.2k+48.0kc ↓850
   ```
+- **Alerts before you hit a limit**: a desktop notification at 80% and 95% (you pick),
+  a warning when your current pace reaches the 5-hour limit before it resets, and a
+  note when it resets. The forecast shows in the status line too: `5h 72% ⚠35m`.
+- **A tray icon** on Windows with your 5-hour usage next to the clock.
+- **What costs the most**: your most expensive prompts, how much of each session came
+  from cache, and a `/compact` hint when the context window is nearly full.
+- **Any date range**, with **CSV export** for spreadsheets.
+- **Warnings when data stops arriving**: a profile whose telemetry is missing, or an
+  account that went quiet.
 - **Context window fill** for each live session.
 - **Add accounts from the dashboard**: works immediately, no restart. On the same
   computer one click sets up the Claude Code profile and a `claude-<name>` command.
@@ -54,8 +67,13 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 - **Several accounts on one server**: personal and work profiles, or teammates. Each
   account gets its own key, and that key can only see its own data.
 - **Updates itself**: installs follow this repo's GitHub Releases, weekly or within an
-  hour of a new release. Each release is tested before it replaces anything, and
-  computers connected to your server follow its version.
+  hour of a new release. Each release is tested before it replaces anything, the
+  previous version stays one click away, and computers connected to your server follow
+  its version.
+- **Settings in the dashboard**: alerts, what the status line shows, history length,
+  port, and backups you can download and restore.
+- **On your phone**: the dashboard installs to your home screen, and works privately
+  from anywhere through Tailscale.
 - **Self-hosted and private**: SQLite on your own machine. No prompts, code or file
   paths are ever stored.
 - **No dependencies**: Python standard library only. On Windows, the installer
@@ -85,7 +103,7 @@ Everything stays inside your user profile:
 |---|---|
 | App + private Python 3.13 (embeddable, SHA-256 verified) | `%LOCALAPPDATA%\Programs\claude-io-meter` |
 | Database, tokens, log | `...\claude-io-meter\data` |
-| Starts at sign-in | `HKCU\...\Run\ClaudeIoMeter` (shows under Task Manager → Startup apps) |
+| Starts at sign-in | `HKCU\...\Run\ClaudeIoMeter` (shows under Task Manager → Startup apps), with the tray icon |
 | Claude Code wiring | `statusLine` and OpenTelemetry `env` in `~\.claude\settings.json`. The original is backed up as `settings.json.before-io-meter` |
 | Dashboard shortcut | Start menu → *Claude IO Meter* |
 | `claude-<account>` commands (if you add accounts) | `...\claude-io-meter\bin`, added to your user PATH |
@@ -131,10 +149,10 @@ Or invoke the script as a script block to use normal parameters:
 
 Go to **Settings → Apps → Installed apps → Claude I/O Meter → Uninstall**.
 
-The uninstaller stops the server, removes the autostart entry, the shortcut and any
+The uninstaller stops the server and the tray icon, removes the autostart entry, the shortcut and any
 `claude-<account>` commands, and takes its settings back out of every Claude Code
 profile it set up. Your previous status line and any env values it replaced are restored.
-It asks whether to keep your usage history for a future reinstall.
+It asks whether to keep your usage history (and its backups) for a future reinstall.
 
 Scripted removal:
 
@@ -207,6 +225,91 @@ On Windows the installer takes `-Account work -ClaudeConfigDir "$HOME\.claude-wo
 > **Fair use:** tracking several accounts you're entitled to use is fine. Using several
 > accounts to get around usage limits is not allowed by Anthropic's usage policy.
 
+## Alerts and forecasts
+
+The meter warns you before a limit cuts you off. Each alert shows on the dashboard and,
+if you leave it on, as a desktop notification (Windows, macOS, or `notify-send` on
+Linux):
+
+| Alert | When |
+|---|---|
+| **Threshold** | the 5-hour or 7-day limit passes 80% or 95%. Each fires once per window, per account. A jump straight past both sends one alert |
+| **Pace** | at the rate you've used the 5-hour window over the last hour, you'd hit 100% within 30 minutes, before it resets |
+| **Reset** | a window you were warned about has reset |
+
+The thresholds, the pace warning's lead time and the notifications themselves are under
+**Settings → Alerts**, which also has a **Send a test notification** button.
+
+The forecast is on the dashboard (*At this pace you'll hit it in 25m*) and in the
+status line, after the 5-hour meter:
+
+```
+[work] Opus │ ctx 84% /compact? │ 5h 72% ↻1h20m ⚠35m │ 7d 41% ↻3d4h
+```
+
+On Windows a **tray icon** next to the clock shows the fullest 5-hour window as a ring
+with its percentage. Hover for each account's numbers, double-click for the dashboard,
+right-click for Updates and Settings. It gets a dot when something needs a look. Turn
+it off under **Settings → Server**.
+
+## Finding what costs the most
+
+- **Most expensive prompts**: each prompt you typed, with the requests it caused (tool
+  calls and subagents included), their tokens and the API-price estimate. Click one to
+  open its session. Only the prompt's length is known, never its text.
+- **Cached %** for each session: how much of the input came from the prompt cache.
+  High is good. Sessions that keep re-reading a very large context, or whose cache keeps
+  expiring, get a tip.
+- **`/compact?`** appears in the status line once the context window is 80% full.
+- **Health warnings** at the top of the dashboard: a profile whose status line reports
+  but whose telemetry never arrives (so input and output counts are missing), an account
+  key that never sent anything, or one that has been quiet for 3 days (adjustable). Each
+  can be dismissed for a week.
+
+## Settings, backups and export
+
+**Settings** in the dashboard header (admin key only):
+
+<img src="docs/settings.png" alt="Settings, Status line tab: checkboxes for each part of the status line and a live preview" width="560">
+
+| Tab | |
+|---|---|
+| **Alerts** | on/off, thresholds for each window, pace warning, reset notes, desktop notifications, test button |
+| **Status line** | which parts it shows (account, model, context, `/compact` hint, limits, pace warning, last request, session cost) and a compact mode for narrow terminals, with a live preview. Every connected computer picks the change up within seconds |
+| **Data** | how long history is kept, database size, weekly automatic backups, download, save and restore |
+| **Server** | the port (Windows install: the server, its autostart, the Start menu shortcut and the profiles on this computer all move together), the tray icon, the quiet-account warning |
+| **Phone** | the steps below |
+
+**Backups** are one zip each: a consistent copy of the database taken while the server
+runs, plus your keys and settings. A backup is saved to `data/backups` every week (the
+last 4 are kept), and you can download one or save one at any time. Restoring, from that
+list or from a file, saves the current state first.
+
+**Date range and CSV**: pick **Custom** next to 24h / 7d / 30d for any range of days.
+**Export CSV** downloads every request in the current range and account, one row each,
+ready for a spreadsheet.
+
+## On your phone
+
+The dashboard is an installable web app. With [Tailscale](https://tailscale.com) it
+works from anywhere, and only your own devices can reach it:
+
+1. Install Tailscale on the computer running the meter and on your phone, signed in to
+   the same account.
+2. On the computer, run once:
+   ```
+   tailscale serve --bg 8787
+   ```
+   The first time, Tailscale asks you to turn on HTTPS for your network.
+3. On the phone, open the `https://<computer>.<tailnet>.ts.net` address it prints, with
+   `/#token=<admin key>` added. **Settings → Phone** shows the exact suffix to copy.
+4. iPhone: Share → **Add to Home Screen**. Android: ⋮ → **Install app**.
+
+The phone remembers the key, so the home screen icon opens straight to your numbers.
+**Settings → Phone → Forget the key on this device** removes it. Requests that arrive
+through Tailscale never count as "this computer", so they can't set up Claude Code
+profiles on it.
+
 ## Automatic updates
 
 Installs follow this repo's **GitHub Releases**. Only versions published as a release
@@ -239,6 +342,11 @@ a database in a separate process. Only then is it installed:
   the new files are copied in, and the server restarts itself.
 - **Git checkouts and Docker** aren't changed in place. The dashboard still tells you
   when there's a new release, and you update with `git pull` or a new image.
+
+**Rolling back.** After an update, the version you had before stays in `app.previous`,
+and **Updates → Roll back to …** puts it back and restarts. Automatic updates then skip
+the version you rolled back from until a newer one comes out. **Update now** still
+installs it if you ask.
 
 **Computers connected to your server** (through an Accounts link) keep their status
 line at the server's version on their own. They check at most every 6 hours, and only
@@ -328,14 +436,18 @@ cover them.
 | `IOMETER_DB` / `--db` | `app/iometer.db` | SQLite file |
 | `IOMETER_TOKEN` | none | admin token. With no token at all, the server is open, which is fine on 127.0.0.1 |
 | `IOMETER_ACCOUNTS` / `--accounts` | `app/accounts.json` | per-account tokens and aliases ([example](examples/accounts.example.json)) |
-| `IOMETER_DATA_DIR` / `--data-dir` | `data/` next to `app/` | update settings and state, connected profiles, `claude-<account>` launchers |
-| `IOMETER_RETENTION_DAYS` | `90` | older rows are pruned hourly |
+| `IOMETER_DATA_DIR` / `--data-dir` | `data/` next to `app/` | settings (`config.json`), backups, update state, connected profiles, `claude-<account>` launchers |
+| `IOMETER_RETENTION_DAYS` | `90` | older rows are pruned hourly. **Settings → Data** overrides it |
 | `IOMETER_LOG` / `--log` | none | append output to a file, rotated at 5 MB |
 | `-v` | off | log every request |
 
 The status line script reads `--account`, `--url`, `--config <json>`, or the
 `IOMETER_ACCOUNT`, `IOMETER_URL`, `IOMETER_TOKEN` and `IOMETER_CONFIG` environment
-variables. If the server is down, the status line still draws.
+variables. If the server is down, the status line still draws, using the last
+preferences it received.
+
+Everything under **Settings** lives in `data/config.json`, which you can also edit by
+hand while the server is stopped.
 
 ## HTTP API
 
@@ -344,7 +456,10 @@ variables. If the server is down, the status line still draws.
 | `POST /v1/logs` | OTLP/HTTP **JSON** logs. Protobuf gets a 415 response, so set `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json` |
 | `POST /v1/metrics` | accepted and ignored |
 | `POST /ingest/statusline` | status line snapshot |
-| `GET /api/summary?hours=24&tz=-300&account=work` | totals, time series, per-model, per-session and per-account rollups, plus limits. `tz` is the viewer's UTC offset in minutes |
+| `GET /api/summary?hours=24&tz=-300&account=work` | totals, time series, per-model, per-session and per-account rollups, limits with forecasts, top prompts, health and recent alerts. `tz` is the viewer's UTC offset in minutes. `from` and `to` (Unix seconds) pick a custom range |
+| `GET /api/glance` | each account's limits and pace, for the tray icon |
+| `GET /api/alerts` | recent alerts |
+| `GET /api/export.csv?from=&to=&account=` | one row per request (last 30 days if no range) |
 | `GET /api/sessions/<id>` | requests in one session |
 | `GET /healthz` | liveness and version |
 | `GET /api/admin/accounts` | accounts, keys (last 4 characters), sign-ins without a name, profiles on this computer |
@@ -354,7 +469,13 @@ variables. If the server is down, the status line still draws.
 | `DELETE /api/admin/accounts/<name>?disconnect=1` | revoke its key (and undo the profile on this computer) |
 | `GET /api/admin/updates` | installed version, latest release, mode, last result |
 | `POST /api/admin/updates` `{mode}` | `off`, `weekly` or `release` |
-| `POST /api/admin/updates/check` · `/apply` | check GitHub now · install the newer release now |
+| `POST /api/admin/updates/check` · `/apply` · `/rollback` | check GitHub now · install the newer release now · go back to the previous version |
+| `GET` · `POST /api/admin/settings` | read · change settings (partial JSON, validated) |
+| `POST /api/admin/settings/port` `{port}` | move the server (Windows install) |
+| `POST /api/admin/alerts/test` | send a test notification |
+| `GET /api/admin/backup.zip` | download a backup |
+| `POST /api/admin/backups` · `GET /api/admin/backups/<name>` | save a backup in `data/backups` · download one |
+| `POST /api/admin/restore` | restore a zip upload (`Content-Type: application/zip`) or `{name}` of a saved backup |
 | `GET /connect/<code>.ps1` · `.sh` | the one-line setup scripts (no auth needed, expire after 15 minutes) |
 | `GET /dist/<file>` | `statusline.py`, `connect.py`, installer scripts, for connect mode |
 
@@ -384,8 +505,18 @@ new ones. On macOS/Linux, make sure `~/.local/bin` is on your PATH.
 **The connect command says the link expired.** Click **Set up another computer** next
 to the account for a fresh one.
 
-**Port in use.** Re-run the installer with `-Port 8899`. It moves the server and points
-every profile it has wired at the new port.
+**Port in use.** Change it under **Settings → Server**, or re-run the installer with
+`-Port 8899`. Either way the server moves and every profile it wired on this computer
+follows. Computers connected through a link need a fresh setup command.
+
+**No desktop notifications.** Try **Settings → Alerts → Send a test notification**. On
+Windows, check that Focus Assist / Do not disturb is off and that notifications are
+allowed for Windows PowerShell. On Linux, `notify-send` (libnotify) must be installed.
+Alerts always appear on the dashboard either way.
+
+**The tray icon is missing.** Windows may have tucked it under the ^ arrow: drag it next
+to the clock. If you closed it, it comes back at the next sign-in, or turn it off and on
+under **Settings → Server**.
 
 **Cost looks high for a Pro plan.** It's Claude Code's API list-price estimate, so it
 shows what the same usage would cost on the API. Subscriptions aren't billed per token.
@@ -400,9 +531,12 @@ python3 tools/fake_feed.py --multi          # two simulated accounts
 
 ```
 app/        server.py · statusline.py · connect.py · updater.py · dashboard.html · VERSION
+            insights.py (forecasts, hints, health, export) · alerts.py · config.py · backup.py
+            tray.ps1 (Windows tray icon) · static/ (app icons, manifest, service worker)
 install/    install.ps1 · uninstall.ps1   (Windows, per-user)
 tools/      fake_feed.py (simulated Claude Code data) · ci_tests.py
 tests/      test_server.py · test_admin.py · test_connect.py · test_updater.py
+            test_insights.py · test_settings.py
 .github/    CI on every push · release workflow on v* tags
 examples/   settings.example.json · accounts.example.json
 ```

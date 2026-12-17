@@ -51,7 +51,17 @@ def kv(attrs):
     return [{"key": k, "value": v} for k, v in attrs.items()]
 
 
-def api_request(ts, session_id, model, email):
+def user_prompt(ts, session_id, prompt_id, email):
+    return {
+        "timeUnixNano": str(int(ts * 1e9)),
+        "body": s("claude_code.user_prompt"),
+        "attributes": kv({"event.name": s("user_prompt"), "session.id": s(session_id),
+                          "prompt.id": s(prompt_id), "prompt_length": i(random.randint(40, 2400)),
+                          "user.email": s(email)}),
+    }
+
+
+def api_request(ts, session_id, model, email, prompt_id=None):
     fresh = random.randint(5, 4000)
     cache_read = random.randint(10_000, 140_000)
     cache_write = random.choice([0, 0, random.randint(500, 20_000)])
@@ -65,7 +75,7 @@ def api_request(ts, session_id, model, email):
             "event.timestamp": s(time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))),
             "session.id": s(session_id),
             "user.email": s(email),
-            "prompt.id": s(uuid.uuid4()),
+            "prompt.id": s(prompt_id or uuid.uuid4()),
             "model": s(model),
             "input_tokens": i(fresh),
             "output_tokens": i(out),
@@ -100,11 +110,17 @@ def main():
     ]
 
     by_resource = {}
-    for _ in range(args.count):
+    n = 0
+    while n < args.count:  # prompts, each causing a few requests (tool calls, subagents)
         sid, _, _, model, label, email, _ = random.choice(sessions)
         ts = now - random.random() ** 1.3 * args.hours * 3600
-        rec = api_request(ts, sid, model if random.random() > .15 else MODELS[2], email)
-        by_resource.setdefault(label, []).append(rec)
+        pid = str(uuid.uuid4())
+        recs = [user_prompt(ts, sid, pid, email)]
+        for k in range(random.choice([1, 1, 2, 3, 5, 8])):
+            recs.append(api_request(ts + k * random.uniform(3, 40), sid,
+                                    model if random.random() > .15 else MODELS[2], email, pid))
+            n += 1
+        by_resource.setdefault(label, []).extend(recs)
 
     for label, records in by_resource.items():
         records.sort(key=lambda r: int(r["timeUnixNano"]))
@@ -130,11 +146,32 @@ def main():
         if label:
             snap["account"] = label
         if has_limits:
-            snap["rate_limits"] = {
-                "five_hour": {"used_percentage": 37.5, "resets_at": int(now + 2 * 3600 + 900)},
-                "seven_day": {"used_percentage": 64.2, "resets_at": int(now + 3 * 86400)},
-            }
-        print(f"status {project:<16}", post(args.url, args.token, "/ingest/statusline", snap))
+            # a rising 5-hour window over the last 50 minutes, so the forecast has a pace to fit
+            resets5, resets7 = int(now + 2 * 3600 + 900), int(now + 3 * 86400)
+            for k in range(11 if n == 0 else 1):
+                age = (10 - k) * 300 if n == 0 else 0
+                snap["ts"] = now - age
+                snap["rate_limits"] = {
+                    "five_hour": {"used_percentage": round(52 + 3.1 * k + random.uniform(-.4, .4), 1)
+                                  if n == 0 else 83.0, "resets_at": resets5},
+                    "seven_day": {"used_percentage": 64.2, "resets_at": resets7},
+                }
+                code = post(args.url, args.token, "/ingest/statusline", snap)
+        else:
+            code = post(args.url, args.token, "/ingest/statusline", snap)
+        print(f"status {project:<16}", code)
+
+    # a profile whose status line reports but whose telemetry never arrives (shows a health warning)
+    sid = str(uuid.uuid4())
+    for k in range(4):
+        snap = {"session_id": sid, "session_name": "Laptop session", "ts": now - (3 - k) * 400,
+                "model": {"id": MODELS[1], "display_name": "Sonnet"},
+                "workspace": {"project_dir": "/home/me/src/side-project"},
+                "context_window": {"used_percentage": 20 + k * 5}}
+        if args.multi:
+            snap["account"] = "laptop"
+        post(args.url, args.token, "/ingest/statusline", snap)
+    print("status laptop (no telemetry)")
 
 
 if __name__ == "__main__":

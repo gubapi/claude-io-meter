@@ -34,7 +34,11 @@ Stdlib only. Python 3.9+.
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
+import io
+import socket
+import tempfile
 import subprocess
 import hashlib
 import hmac
@@ -66,9 +70,23 @@ try:
     import updater
 except Exception:  # pragma: no cover
     updater = None
+import alerts as alerts_mod  # noqa: E402
+import backup as backup_mod  # noqa: E402
+import config as config_mod  # noqa: E402
+import insights  # noqa: E402
 
 STARTED = time.time()
 MAX_BODY = 5 * 1024 * 1024
+STATIC = {  # path -> (file, content type)
+    "/manifest.webmanifest": ("static/manifest.webmanifest", "application/manifest+json"),
+    "/sw.js": ("static/sw.js", "text/javascript; charset=utf-8"),
+    "/static/icon-192.png": ("static/icon-192.png", "image/png"),
+    "/static/icon-512.png": ("static/icon-512.png", "image/png"),
+    "/static/icon-maskable.png": ("static/icon-maskable.png", "image/png"),
+    "/static/apple-touch-icon.png": ("static/apple-touch-icon.png", "image/png"),
+    "/favicon.ico": ("static/icon-192.png", "image/png"),
+}
+MAX_RESTORE = 1024 * 1024 * 1024
 DIST_FILES = {
     "statusline.py": [HERE / "statusline.py"],
     "connect.py": [HERE / "connect.py"],
@@ -122,12 +140,32 @@ CREATE TABLE IF NOT EXISTS limits (
     account           TEXT,
     session_id        TEXT
 );
+CREATE TABLE IF NOT EXISTS prompts (
+    prompt_id   TEXT PRIMARY KEY,
+    ts          REAL,
+    session_id  TEXT,
+    account     TEXT,
+    length      INTEGER
+);
+CREATE TABLE IF NOT EXISTS alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          REAL NOT NULL,
+    account     TEXT,
+    window      TEXT,
+    kind        TEXT,
+    threshold   REAL,
+    resets_at   REAL,
+    title       TEXT,
+    message     TEXT,
+    delivered   TEXT
+);
 """
 
 # columns added after v0.1; applied to older databases on startup
 MIGRATIONS = {
     "requests": [("account", "TEXT")],
-    "sessions": [("account", "TEXT"), ("account_strong", "INTEGER NOT NULL DEFAULT 0")],
+    "sessions": [("account", "TEXT"), ("account_strong", "INTEGER NOT NULL DEFAULT 0"),
+                 ("statusline_seen", "INTEGER NOT NULL DEFAULT 0"), ("last_statusline", "REAL")],
     "limits": [("account", "TEXT"), ("session_id", "TEXT")],
 }
 
@@ -139,6 +177,9 @@ CREATE INDEX IF NOT EXISTS ix_sessions_account ON sessions(account, last_seen);
 CREATE INDEX IF NOT EXISTS ix_limits_ts        ON limits(ts);
 CREATE INDEX IF NOT EXISTS ix_limits_account   ON limits(account, ts);
 CREATE INDEX IF NOT EXISTS ix_limits_session   ON limits(session_id);
+CREATE INDEX IF NOT EXISTS ix_prompts_session  ON prompts(session_id);
+CREATE INDEX IF NOT EXISTS ix_alerts_ts        ON alerts(ts);
+CREATE INDEX IF NOT EXISTS ix_alerts_key       ON alerts(account, window, kind);
 """
 
 IDENTITY_KEYS = ("iometer.account", "user.email", "user.account_uuid", "user.account_id")
@@ -428,15 +469,27 @@ def _record_ts(rec: dict, attrs: dict) -> float:
 
 def parse_api_requests(payload: dict) -> list[dict]:
     """Pull claude_code.api_request events out of an ExportLogsServiceRequest."""
-    rows = []
+    return parse_events(payload)[0]
+
+
+def parse_events(payload: dict) -> tuple:
+    """(api_request rows, user_prompt rows) from an ExportLogsServiceRequest."""
+    rows, prompts = [], []
     for rl in payload.get("resourceLogs") or []:
         resource = _attrs(_get(rl, "resource", "attributes"))
         for sl in rl.get("scopeLogs") or []:
             for rec in sl.get("logRecords") or []:
                 a = dict(resource)
                 a.update(_attrs(rec.get("attributes")))
-                name = a.get("event.name") or _any_value(rec.get("body") or {}) or ""
-                if str(name).split(".")[-1] != "api_request":
+                name = str(a.get("event.name") or _any_value(rec.get("body") or {}) or "").split(".")[-1]
+                if name == "user_prompt" and a.get("prompt.id"):
+                    # only the length: prompt text is redacted by Claude Code and never stored
+                    prompts.append({"prompt_id": str(a["prompt.id"]), "ts": _record_ts(rec, a),
+                                    "session_id": a.get("session.id"),
+                                    "length": _int(a.get("prompt_length")) or None,
+                                    "_ident": {k: a.get(k) for k in IDENTITY_KEYS}})
+                    continue
+                if name != "api_request":
                     continue
                 ts = _record_ts(rec, a)
                 row = {
@@ -462,7 +515,7 @@ def parse_api_requests(payload: dict) -> list[dict]:
                     rid = "anon-" + hashlib.sha1(key).hexdigest()[:20]
                 row["request_id"] = str(rid)
                 rows.append(row)
-    return rows
+    return rows, prompts
 
 
 # --------------------------------------------------------------------------
@@ -475,6 +528,12 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.path = path
+        self._last_limit: dict[str, tuple] = {}
+        self.migrate()
+
+    def migrate(self):
+        """Create missing tables, columns and indexes (also after a restore)."""
         self.db.executescript(SCHEMA)
         for table, cols in MIGRATIONS.items():
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -483,7 +542,7 @@ class Store:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         self.db.executescript(INDEXES)
         self.db.commit()
-        self._last_limit: dict[str, tuple] = {}
+        self._last_limit.clear()
 
     # ---- account bookkeeping (call with self.lock held) ------------------
     def _session_account(self, sid: str, acct, strong: bool, ts: float):
@@ -508,6 +567,7 @@ class Store:
                                 (acct, sid))
                 self.db.execute("UPDATE requests SET account=? WHERE session_id=?", (acct, sid))
                 self.db.execute("UPDATE limits SET account=? WHERE session_id=?", (acct, sid))
+                self.db.execute("UPDATE prompts SET account=? WHERE session_id=?", (acct, sid))
             return acct
         if old_strong or not acct:
             return old
@@ -546,7 +606,22 @@ class Store:
             self.db.commit()
         return added
 
-    def add_statusline(self, p: dict, acct, strong: bool) -> None:
+    def add_prompts(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        with self.lock:
+            for r in rows:
+                acct = r.get("account")
+                if r.get("session_id"):
+                    acct = self._session_account(r["session_id"], acct, r.get("strong"), r["ts"])
+                self.db.execute(
+                    """INSERT INTO prompts (prompt_id, ts, session_id, account, length) VALUES (?,?,?,?,?)
+                       ON CONFLICT(prompt_id) DO UPDATE SET length = COALESCE(excluded.length, length)""",
+                    (r["prompt_id"], r["ts"], r.get("session_id"), acct, r.get("length")))
+            self.db.commit()
+
+    def add_statusline(self, p: dict, acct, strong: bool):
+        """Store a snapshot. Returns (account, limits sample or None)."""
         now = _float(p.get("ts")) or time.time()
         sid = _clean(p.get("session_id"))
         project = p.get("project")
@@ -569,17 +644,22 @@ class Store:
                          ctx_used_pct     = COALESCE(?, ctx_used_pct),
                          ctx_window       = COALESCE(?, ctx_window),
                          ctx_input_tokens = COALESCE(?, ctx_input_tokens),
-                         cost_total_usd   = COALESCE(?, cost_total_usd)
+                         cost_total_usd   = COALESCE(?, cost_total_usd),
+                         statusline_seen  = statusline_seen + 1,
+                         last_statusline  = ?
                        WHERE session_id = ?""",
                     (now, _clean(p.get("session_name"), 200), _clean(project), _clean(model),
                      _clean(p.get("version")), _float(cw.get("used_percentage")),
                      _int(cw.get("context_window_size")) or None,
                      _int(cw.get("total_input_tokens")) or None,
-                     _float(_get(p, "cost", "total_cost_usd")), sid))
+                     _float(_get(p, "cost", "total_cost_usd")), now, sid))
             five, week = rl.get("five_hour") or {}, rl.get("seven_day") or {}
             vals = (_float(five.get("used_percentage")), _float(five.get("resets_at")),
                     _float(week.get("used_percentage")), _float(week.get("resets_at")))
+            sample = None
             if any(v is not None for v in vals):
+                sample = dict(zip(("five_hour_pct", "five_hour_resets", "seven_day_pct",
+                                   "seven_day_resets"), vals))
                 key = acct or sid or DEFAULT_ACCOUNT
                 last = self._last_limit.get(key)
                 if last is None or last[0] != vals or now - last[1] >= LIMIT_SAMPLE_EVERY:
@@ -589,11 +669,12 @@ class Store:
                            VALUES (?,?,?,?,?,?,?)""", (now, *vals, acct, sid))
                     self._last_limit[key] = (vals, now)
             self.db.commit()
+        return acct or DEFAULT_ACCOUNT, sample
 
     def retag(self, old: str, new: str) -> None:
         """Move everything filed under `old` (an identity) to account `new`."""
         with self.lock:
-            for table in ("requests", "sessions", "limits"):
+            for table in ("requests", "sessions", "limits", "prompts", "alerts"):
                 self.db.execute(f"UPDATE {table} SET account = ? WHERE LOWER(account) = LOWER(?)",
                                 (new, old))
             self.db.commit()
@@ -614,7 +695,19 @@ class Store:
             self.db.execute("DELETE FROM requests WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM limits WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM sessions WHERE last_seen < ?", (cutoff,))
+            self.db.execute("DELETE FROM prompts WHERE ts < ?", (cutoff,))
+            self.db.execute("DELETE FROM alerts WHERE ts < ?", (cutoff,))
             self.db.commit()
+
+    def stats(self) -> dict:
+        size = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                size += os.path.getsize(f"{self.path}{suffix}")
+            except OSError:
+                pass
+        r = self._q("SELECT COUNT(*) AS n, MIN(ts) AS oldest FROM requests")[0]
+        return {"path": str(self.path), "size": size, "requests": r["n"], "oldest": r["oldest"]}
 
     # ---- reads ----------------------------------------------------------
     def _q(self, sql, args=()):
@@ -629,54 +722,63 @@ class Store:
               COALESCE(SUM(cost_usd),0)              AS cost_usd"""
 
     def latest_limits(self, account=None) -> dict:
-        """Newest rate-limit sample per account, with expired windows blanked."""
+        """Newest value of each limit window per account, with expired windows blanked."""
         now = time.time()
-        rows = self._q(
-            f"""SELECT {ACCT} AS account, ts, five_hour_pct, five_hour_resets,
-                       seven_day_pct, seven_day_resets
-                FROM limits l
-                WHERE ts = (SELECT MAX(ts) FROM limits l2
-                            WHERE COALESCE(l2.account,'{DEFAULT_ACCOUNT}') = {ACCT})
-                  AND (? IS NULL OR {ACCT} = ?)""", (account, account))
         out = {}
-        for r in rows:
-            for w in ("five_hour", "seven_day"):
-                if r.get(f"{w}_resets") and r[f"{w}_resets"] < now:
-                    r[f"{w}_pct"] = None  # Claude Code drops a window once it resets
-            out[r["account"]] = r
+        for w in ("five_hour", "seven_day"):
+            rows = self._q(
+                f"""SELECT {ACCT} AS account, ts, {w}_pct AS pct, {w}_resets AS resets
+                    FROM limits l
+                    WHERE {w}_pct IS NOT NULL AND (? IS NULL OR {ACCT} = ?)
+                      AND ts = (SELECT MAX(ts) FROM limits l2
+                                WHERE COALESCE(l2.account,'{DEFAULT_ACCOUNT}') = {ACCT}
+                                  AND l2.{w}_pct IS NOT NULL)""", (account, account))
+            for r in rows:
+                d = out.setdefault(r["account"], {"account": r["account"], "ts": r["ts"],
+                                                  "five_hour_pct": None, "five_hour_resets": None,
+                                                  "seven_day_pct": None, "seven_day_resets": None})
+                d["ts"] = max(d["ts"], r["ts"])
+                expired = r["resets"] and r["resets"] < now  # Claude Code drops a window once it resets
+                d[f"{w}_pct"] = None if expired else r["pct"]
+                d[f"{w}_resets"] = r["resets"]
         return out
 
-    def summary(self, hours: float, tz_offset_s: int, account=None, visible=None) -> dict:
+    def summary(self, hours: float, tz_offset_s: int, account=None, visible=None,
+                since=None, until=None) -> dict:
         """
         account: filter to one account (None = all visible).
         visible: restrict the account list to this one account (scoped tokens).
+        since/until: an explicit range (epoch seconds) instead of the last `hours`.
         """
         now = time.time()
-        since = now - hours * 3600
+        until = min(until or now, now)
+        since = since if since is not None else until - hours * 3600
+        hours = (until - since) / 3600
         step = 3600 if hours <= 48 else 86400
         flt = f"(? IS NULL OR {ACCT} = ?)"
+        rng = "ts >= ? AND ts <= ?"
         S = self.SUMS
-        totals = self._q(f"SELECT {S} FROM requests WHERE ts >= ? AND {flt}",
-                         (since, account, account))[0]
+        totals = self._q(f"SELECT {S} FROM requests WHERE {rng} AND {flt}",
+                         (since, until, account, account))[0]
 
         # buckets aligned to the viewer's local hour / midnight
         rows = self._q(
             f"""SELECT CAST((ts + ?) / ? AS INTEGER) * ? - ? AS bucket, {S}
-                FROM requests WHERE ts >= ? AND {flt} GROUP BY bucket ORDER BY bucket""",
-            (tz_offset_s, step, step, tz_offset_s, since, account, account))
+                FROM requests WHERE {rng} AND {flt} GROUP BY bucket ORDER BY bucket""",
+            (tz_offset_s, step, step, tz_offset_s, since, until, account, account))
         by_bucket = {int(r["bucket"]): r for r in rows}
         first = int((since + tz_offset_s) // step) * step - tz_offset_s
         empty = {k: 0 for k in totals}
         series, b = [], first
-        while b <= now:
+        while b <= until:
             r = by_bucket.get(b, empty)
             series.append({**{k: r[k] for k in totals}, "bucket": b})
             b += step
 
         by_model = self._q(
             f"""SELECT COALESCE(model,'unknown') AS model, {S}
-                FROM requests WHERE ts >= ? AND {flt} GROUP BY model
-                ORDER BY SUM(output_tokens) DESC""", (since, account, account))
+                FROM requests WHERE {rng} AND {flt} GROUP BY model
+                ORDER BY SUM(output_tokens) DESC""", (since, until, account, account))
 
         sessions = self._q(
             f"""SELECT s.session_id, s.name, s.project, s.model, s.version,
@@ -691,11 +793,14 @@ class Store:
                       COALESCE(r.cost_usd,0) AS cost_usd
                FROM sessions s
                LEFT JOIN (SELECT session_id, {S} FROM requests
-                          WHERE ts >= ? GROUP BY session_id) r
+                          WHERE {rng} GROUP BY session_id) r
                  ON r.session_id = s.session_id
-               WHERE s.last_seen >= ?
+               WHERE s.last_seen >= ? AND s.first_seen <= ?
                  AND (? IS NULL OR COALESCE(s.account,'{DEFAULT_ACCOUNT}') = ?)
-               ORDER BY s.last_seen DESC LIMIT 50""", (since, since, account, account))
+               ORDER BY s.last_seen DESC LIMIT 50""", (since, until, since, until, account, account))
+        for s in sessions:
+            s["cache_ratio"] = insights.cache_ratio(s)
+            s["hints"] = insights.session_hints(s)
 
         # every account the caller may see, with its own totals and limits
         acct_rows = self._q(
@@ -708,27 +813,31 @@ class Store:
                 WHERE (? IS NULL OR account = ?)
                 GROUP BY account ORDER BY last_seen DESC""", (visible, visible))
         acct_totals = {r["account"]: r for r in self._q(
-            f"SELECT {ACCT} AS account, {S} FROM requests WHERE ts >= ? GROUP BY 1", (since,))}
+            f"SELECT {ACCT} AS account, {S} FROM requests WHERE {rng} GROUP BY 1", (since, until))}
         lim = self.latest_limits(visible)
+        fcs = insights.forecasts(self, [r["account"] for r in acct_rows if lim.get(r["account"])])
         accounts = []
         for r in acct_rows:
             a = r["account"]
             t = acct_totals.get(a) or {**empty}
             t.pop("account", None)
             accounts.append({"account": a, "last_seen": r["last_seen"], **t,
-                             "limits": lim.get(a)})
+                             "limits": lim.get(a), "forecast": fcs.get(a)})
 
+        forecast = None
         if account:
             limits = lim.get(account) or self.latest_limits(account).get(account)
+            forecast = fcs.get(account) or insights.forecasts(self, [account]).get(account)
         elif len(accounts) == 1:
-            limits = accounts[0]["limits"]
+            limits, forecast = accounts[0]["limits"], accounts[0]["forecast"]
         else:
             limits = None  # several accounts: the dashboard shows one meter pair each
 
-        return {"now": now, "since": since, "hours": hours, "step": step,
+        return {"now": now, "since": since, "until": until, "hours": hours, "step": step,
                 "account": account, "totals": totals, "series": series,
                 "by_model": by_model, "sessions": sessions, "accounts": accounts,
-                "limits": limits}
+                "limits": limits, "forecast": forecast,
+                "top_prompts": insights.top_prompts(self, since, until, account)}
 
     def session_detail(self, sid: str, visible=None, limit: int = 500):
         s = self._q(f"SELECT *, COALESCE(account,'{DEFAULT_ACCOUNT}') AS account "
@@ -758,11 +867,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.verbose:
             sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
-    def _send(self, code: int, body: bytes, ctype: str = "application/json"):
+    def _send(self, code: int, body: bytes, ctype: str = "application/json", headers=None,
+              cache=False):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "public, max-age=86400" if cache else "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("X-IOMeter-Version", VERSION)
         self.end_headers()
         if self.command != "HEAD":
@@ -848,8 +960,17 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- helpers for the account manager --------------------------------
     def _is_local(self) -> bool:
+        if self.headers.get("X-Forwarded-For") or self.headers.get("Tailscale-User-Login"):
+            return False  # came through a proxy such as `tailscale serve`
         ip = self.client_address[0]
         return ip in ("127.0.0.1", "::1") or ip.startswith("::ffff:127.")
+
+    def _range(self, qs):
+        since = _float(qs.get("from", [None])[0])
+        until = _float(qs.get("to", [None])[0])
+        if since is not None and until is not None and until <= since:
+            raise HTTPError(400, "'to' must be after 'from'")
+        return since, until
 
     def _base_url(self) -> str:
         """The URL this request reached us at, for links the user will run."""
@@ -948,19 +1069,65 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/connect/"):
             self._connect_script(path[len("/connect/"):])
             return
+        if path in STATIC:
+            f, ctype = STATIC[path]
+            fp = HERE / f
+            if fp.is_file():
+                extra = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
+                self._send(200, fp.read_bytes(), ctype, headers=extra, cache=path.startswith("/static/"))
+                return
+            raise HTTPError(404, "not found")
         if not path.startswith("/api/"):
             raise HTTPError(404, "not found")
         p = self._principal()
         visible = None if p["admin"] else p["account"]
         store = self.server.store
+        srv = self.server
         if path == "/api/summary":
-            hours = min(max(_float(qs.get("hours", ["24"])[0]) or 24, 1), 24 * 90)
+            hours = min(max(_float(qs.get("hours", ["24"])[0]) or 24, 1), 24 * 400)
             tz = max(min(_int(qs.get("tz", ["0"])[0]), 14 * 60), -14 * 60) * 60
             account = visible or _clean(qs.get("account", [""])[0])
-            body = store.summary(hours, tz, account=account, visible=visible)
+            since, until = self._range(qs)
+            body = store.summary(hours, tz, account=account, visible=visible, since=since, until=until)
             body["scoped"] = bool(visible)
             body["admin"] = bool(p["admin"])
+            body["health"] = srv.health(visible)
+            body["alerts"] = srv.alerts.recent(8, visible)
             self._json(200, body)
+        elif path == "/api/glance":
+            self._json(200, srv.glance(visible, bool(p["admin"])))
+        elif path == "/api/alerts":
+            self._json(200, {"alerts": srv.alerts.recent(min(_int(qs.get("limit", ["30"])[0]) or 30, 200),
+                                                         visible)})
+        elif path == "/api/export.csv":
+            since, until = self._range(qs)
+            now = time.time()
+            since = since if since is not None else now - 30 * 86400
+            account = visible or _clean(qs.get("account", [""])[0])
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(insights.CSV_COLUMNS)
+            w.writerows(insights.export_rows(store, since, until or now, account))
+            name = time.strftime("claude-io-meter-%Y%m%d", time.localtime(since))
+            self._send(200, buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8",
+                       headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+        elif path == "/api/admin/settings":
+            self._admin()
+            self._json(200, srv.settings_payload())
+        elif path == "/api/admin/backup.zip":
+            self._admin()
+            blob = backup_mod.make_backup(store, srv.accounts_path, srv.config.path, VERSION)
+            name = time.strftime("claude-io-meter-backup-%Y%m%d-%H%M.zip")
+            self._send(200, blob, "application/zip",
+                       headers={"Content-Disposition": f'attachment; filename="{name}"'})
+        elif path.startswith("/api/admin/backups/"):
+            self._admin()
+            name = unquote(path[len("/api/admin/backups/"):])
+            f = srv.backups_dir / name
+            if not re.fullmatch(r"[\w.-]+\.zip", name) or not f.is_file():
+                raise HTTPError(404, "no such backup")
+            self._send(200, f.read_bytes(), "application/zip",
+                       headers={"Content-Disposition": f'attachment; filename="{name}"'})
         elif path.startswith("/api/sessions/"):
             sid = unquote(path[len("/api/sessions/"):])
             d = store.session_detail(sid, visible=visible)
@@ -1042,6 +1209,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self):
         path = urlparse(self.path).path.rstrip("/")
+        if path == "/api/admin/restore" and "zip" in self.headers.get("Content-Type", ""):
+            self._restore_upload()
+            return
         if path.startswith("/api/admin/"):
             self._admin_post(path)
             return
@@ -1051,10 +1221,11 @@ class Handler(BaseHTTPRequestHandler):
         data = self._read_json()
         auth, store = self.server.auth, self.server.store
         if path == "/v1/logs":
-            rows = parse_api_requests(data)
-            for r in rows:
+            rows, prompts = parse_events(data)
+            for r in rows + prompts:
                 r["account"], r["strong"] = auth.resolve(r.pop("_ident"), p)
             added = store.add_requests(rows)
+            store.add_prompts(prompts)
             if added and self.server.verbose:
                 accts = sorted({r["account"] or DEFAULT_ACCOUNT for r in rows})
                 sys.stderr.write(f"otlp: +{added} api_request ({', '.join(accts)})\n")
@@ -1063,8 +1234,40 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {})  # accepted and ignored; events are the source of truth
         else:
             acct, strong = auth.resolve({"account": data.get("account")}, p)
-            store.add_statusline(data, acct, strong)
-            self._json(200, {"ok": True})
+            acct, sample = store.add_statusline(data, acct, strong)
+            srv = self.server
+            if sample:
+                try:
+                    srv.alerts.on_limits(acct, sample)
+                except Exception as e:
+                    sys.stderr.write(f"alerts: {e!r}\n")
+            fc = insights.forecast(store, acct, "five_hour") if sample else None
+            self._json(200, {
+                "ok": True, "prefs": srv.config.load()["statusline"],
+                "forecast": {"eta": fc.get("eta"), "before_reset": fc["before_reset"],
+                             "resets_at": fc.get("resets_at")} if fc else None})
+
+    def _restore_upload(self):
+        self._admin()
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+            raise HTTPError(403, "cross-origin request refused")
+        n = _int(self.headers.get("Content-Length"))
+        if not n or n > MAX_RESTORE:
+            raise HTTPError(413, "send the backup zip (up to 1 GB)")
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as f:
+            left = n
+            while left:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+            tmp = f.name
+        try:
+            self._json(200, self.server.restore(tmp))
+        finally:
+            os.unlink(tmp)
 
     def _admin_post(self, path):
         self._admin()
@@ -1107,9 +1310,38 @@ class Handler(BaseHTTPRequestHandler):
                                                            data.get("launcher"))})
             return
 
+        srv = self.server
+        if path == "/api/admin/settings":
+            self._json(200, srv.apply_settings(data))
+            return
+        if path == "/api/admin/settings/port":
+            self._json(202, srv.change_port(data.get("port")))
+            return
+        if path == "/api/admin/alerts/test":
+            res = srv.notifier.send("Claude I/O Meter test",
+                                    "Notifications work. You'll see limit alerts like this one.",
+                                    wait=True)
+            self._json(200, res)
+            return
+        if path == "/api/admin/backups":
+            f = backup_mod.snapshot(srv.store, srv.accounts_path, srv.config.path, VERSION,
+                                    srv.backups_dir, prefix="manual", keep=10)
+            self._json(201, {"created": f.name, "backups": backup_mod.list_backups(srv.backups_dir)})
+            return
+        if path == "/api/admin/restore":
+            name = str(data.get("name") or "")
+            f = srv.backups_dir / name
+            if not re.fullmatch(r"[\w.-]+\.zip", name) or not f.is_file():
+                raise HTTPError(404, "no such backup")
+            self._json(200, srv.restore(str(f)))
+            return
+
         if path.startswith("/api/admin/updates"):
             up = self._updater()
             try:
+                if path == "/api/admin/updates/rollback":
+                    self._json(202, up.rollback())
+                    return
                 if path == "/api/admin/updates":
                     up.set_mode(data.get("mode"))
                     self._json(200, up.status())
@@ -1173,14 +1405,188 @@ class Server(ThreadingHTTPServer):
             return  # clients closing keep-alive connections is normal
         super().handle_error(request, client_address)
 
-    def __init__(self, addr, store: Store, auth: Auth, verbose: bool, data_dir=None):
+    def __init__(self, addr, store: Store, auth: Auth, verbose: bool, data_dir=None,
+                 config=None, notifier=None, retention_days=90):
         super().__init__(addr, Handler)
         self.store, self.auth, self.verbose = store, auth, verbose
         self.links = Links()
         self.updater = None
+        self.restart = None  # set by main(): re-exec this process (updates, port change)
         # where profile wiring keeps its records (shared with the installers)
         self.data_dir = Path(data_dir) if data_dir else (
             connect.default_data_dir() if connect else HERE.parent / "data")
+        self.accounts_path = auth.path
+        self.config = config or config_mod.Config(self.data_dir / "config.json")
+        self.backups_dir = self.data_dir / "backups"
+        self.retention_default = retention_days
+        self.notifier = notifier or alerts_mod.Notifier(lambda: self.dashboard_url())
+        self.alerts = alerts_mod.AlertEngine(store, self.config, self.notifier,
+                                             log=lambda m: verbose and sys.stderr.write(m + "\n"))
+
+    # ---- addresses -----------------------------------------------------------
+    @property
+    def port(self) -> int:
+        return self.server_address[1]
+
+    def local_url(self) -> str:
+        h = self.server_address[0]
+        if h in ("0.0.0.0", "::", "", "::1", "127.0.0.1"):
+            h = "127.0.0.1"
+        return f"http://{h}:{self.port}"
+
+    def admin_token(self):
+        return next((t for t, p in self.auth.tokens.items() if p["admin"]), None)
+
+    def dashboard_url(self, open_=None) -> str:
+        frag = {}
+        tok = self.admin_token()
+        if tok:
+            frag["token"] = tok
+        if open_:
+            frag["open"] = open_
+        return self.local_url() + "/" + ("#" + "&".join(f"{k}={v}" for k, v in frag.items()) if frag else "")
+
+    def kind(self) -> str:
+        return self.updater.kind if self.updater else "files"
+
+    def retention_days(self) -> int:
+        return self.config.get("data", "retention_days") or self.retention_default
+
+    # ---- views ---------------------------------------------------------------
+    def health(self, visible=None) -> list:
+        keyed = [{"account": a["account"], "created": a.get("created")}
+                 for a in self.auth.account_tokens()]
+        try:
+            up = self.updater.status() if self.updater and not visible else None
+        except Exception:
+            up = None
+        return insights.health(self.store, keyed, self.config.get("health", "quiet_days") or 3,
+                               up, visible)
+
+    def glance(self, visible=None, admin=False) -> dict:
+        lim = self.store.latest_limits(visible)
+        fcs = insights.forecasts(self.store, list(lim))
+        rows = []
+        for a, l in lim.items():
+            f5 = (fcs.get(a) or {}).get("five_hour") or {}
+            rows.append({"account": a, "five_hour_pct": l.get("five_hour_pct"),
+                         "five_hour_resets": l.get("five_hour_resets"),
+                         "seven_day_pct": l.get("seven_day_pct"),
+                         "seven_day_resets": l.get("seven_day_resets"),
+                         "eta": f5.get("eta") if f5.get("before_reset") else None})
+        rows.sort(key=lambda r: -(r["five_hour_pct"] if r["five_hour_pct"] is not None else -1))
+        avail = False
+        if admin and self.updater:
+            try:
+                avail = self.updater.status()["available"]
+            except Exception:
+                pass
+        return {"version": VERSION, "now": time.time(), "accounts": rows,
+                "worst": rows[0] if rows else None, "issues": len(self.health(visible)),
+                "update_available": avail, "tray": {"enabled": bool(self.config.get("tray", "enabled"))},
+                "dashboard": self.dashboard_url() if admin else self.local_url() + "/"}
+
+    def settings_payload(self) -> dict:
+        cfg = self.config.load()
+        return {
+            "config": cfg, "version": VERSION, "kind": self.kind(), "windows": os.name == "nt",
+            "port": self.port, "port_editable": os.name == "nt" and self.kind() == "windows",
+            "retention_effective": self.retention_days(), "retention_default": self.retention_default,
+            "db": self.store.stats(), "backups": backup_mod.list_backups(self.backups_dir),
+            "tray": {"available": self.tray_available(), "enabled": cfg["tray"]["enabled"]},
+            "notifier": self.notifier.method, "dashboard_url": self.dashboard_url(),
+        }
+
+    # ---- changes -------------------------------------------------------------
+    def apply_settings(self, patch: dict) -> dict:
+        before = self.retention_days()
+        try:
+            self.config.update(patch)
+        except config_mod.ConfigError as e:
+            raise HTTPError(400, str(e))
+        if self.retention_days() < before:
+            self.store.prune(self.retention_days())
+        if (patch.get("tray") or {}).get("enabled"):
+            self.start_tray()
+        return self.settings_payload()
+
+    def restore(self, zip_path) -> dict:
+        try:
+            backup_mod.inspect(zip_path)
+            backup_mod.snapshot(self.store, self.accounts_path, self.config.path, VERSION,
+                                self.backups_dir, prefix="before-restore", keep=3)
+            res = backup_mod.restore_backup(self.store, self.accounts_path, self.config.path,
+                                            zip_path, migrate=self.store.migrate)
+        except backup_mod.BackupError as e:
+            raise HTTPError(400, str(e))
+        self.auth._reload()
+        return res
+
+    def tray_available(self) -> bool:
+        return os.name == "nt" and (HERE / "tray.ps1").is_file()
+
+    def start_tray(self) -> bool:
+        """Windows: start the tray icon (it exits by itself if one is already running)."""
+        if not self.tray_available() or not self.config.get("tray", "enabled"):
+            return False
+        env = {**os.environ, "IOMETER_TRAY_TOKEN": self.admin_token() or ""}
+        try:
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                 "-File", str(HERE / "tray.ps1"), "-Port", str(self.port),
+                 "-DataDir", str(self.data_dir), "-Accounts", str(self.accounts_path)],
+                env=env, close_fds=True, creationflags=0x08000000 | 0x00000200)
+            return True
+        except OSError as e:
+            sys.stderr.write(f"tray: {e}\n")
+            return False
+
+    def change_port(self, new_port) -> dict:
+        if not (os.name == "nt" and self.kind() == "windows"):
+            raise HTTPError(409, "Changing the port here works on the Windows install. "
+                                 "Elsewhere, start the server with --port or IOMETER_PORT.")
+        try:
+            new_port = int(new_port)
+        except (TypeError, ValueError):
+            raise HTTPError(400, "port must be a number")
+        if not 1024 <= new_port <= 65535 or new_port == self.port:
+            raise HTTPError(400, "pick a different port between 1024 and 65535")
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", new_port))
+            except OSError:
+                raise HTTPError(409, f"port {new_port} is already in use")
+        old_url, new_url = self.local_url(), f"http://127.0.0.1:{new_port}"
+        if connect:
+            connect.move(old_url, new_url, self.data_dir)
+        import winreg
+        run = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            value, typ = winreg.QueryValueEx(k, "ClaudeIoMeter")
+            winreg.SetValueEx(k, "ClaudeIoMeter", 0, typ,
+                              re.sub(r"--port\s+\d+", f"--port {new_port}", value))
+        inst = self.data_dir / "install.json"
+        try:
+            state = json.loads(inst.read_text(encoding="utf-8-sig"))
+            state["port"] = new_port
+            inst.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+        shortcut = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Claude IO Meter.url"
+        try:
+            shortcut.write_text(shortcut.read_text(encoding="utf-8").replace(
+                f"127.0.0.1:{self.port}/", f"127.0.0.1:{new_port}/"), encoding="utf-8")
+        except OSError:
+            pass
+        if "--port" in sys.argv:
+            sys.argv[sys.argv.index("--port") + 1] = str(new_port)
+        else:
+            sys.argv += ["--port", str(new_port)]
+        if self.restart:
+            self.restart()
+        tok = self.admin_token()
+        return {"ok": True, "port": new_port, "url": f"{new_url}/" + (f"#token={tok}" if tok else "")}
+
 
 def main():
     ap = argparse.ArgumentParser(description="Self-hosted token I/O meter for Claude Code")
@@ -1193,7 +1599,7 @@ def main():
     ap.add_argument("--retention-days", type=int,
                     default=int(os.environ.get("IOMETER_RETENTION_DAYS", "90")))
     ap.add_argument("--data-dir", default=os.environ.get("IOMETER_DATA_DIR"),
-                    help="where Claude Code profile wiring is recorded (default: next to app/)")
+                    help="settings, backups and profile records (default: data/ next to app/)")
     ap.add_argument("--log", default=os.environ.get("IOMETER_LOG"),
                     help="append output to this file (rotated at 5 MB)")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -1216,16 +1622,24 @@ def main():
                          "anyone who can reach this port can read and write your data\n")
 
     store = Store(args.db)
-    store.prune(args.retention_days)
+    srv = Server((args.host, args.port), store, auth, args.verbose, args.data_dir,
+                 retention_days=args.retention_days)
+    store.prune(srv.retention_days())
 
-    def pruner():
+    def housekeeping():
         while True:
             time.sleep(3600)
-            store.prune(args.retention_days)
+            try:
+                store.prune(srv.retention_days())
+                cfg = srv.config.get("data")
+                if cfg.get("auto_backup") and backup_mod.due(srv.backups_dir):
+                    backup_mod.snapshot(store, srv.accounts_path, srv.config.path, VERSION,
+                                        srv.backups_dir, keep=cfg.get("backups_keep") or 4)
+            except Exception as e:
+                sys.stderr.write(f"housekeeping: {e!r}\n")
 
-    threading.Thread(target=pruner, daemon=True).start()
-
-    srv = Server((args.host, args.port), store, auth, args.verbose, args.data_dir)
+    threading.Thread(target=housekeeping, daemon=True).start()
+    srv.alerts.start()
 
     restarting = threading.Event()
 
@@ -1233,12 +1647,14 @@ def main():
         restarting.set()
         threading.Thread(target=lambda: (time.sleep(0.5), srv.shutdown()), daemon=True).start()
 
+    srv.restart = restart
     if updater is not None:
         try:
             srv.updater = updater.Updater(app_dir=HERE, data_dir=srv.data_dir, restart=restart)
             srv.updater.start()
         except Exception as e:
             sys.stderr.write(f"updates disabled: {e}\n")
+    threading.Timer(2.0, srv.start_tray).start()
     print(time.strftime("%Y-%m-%d %H:%M:%S"), end="  ")
     n_scoped = sum(1 for t in auth.tokens.values() if not t["admin"])
     print(f"claude-io-meter on http://{args.host}:{args.port}  db={args.db}  "
@@ -1247,16 +1663,15 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
-    if restarting.is_set():  # an update replaced our files: come back as the new version
+    if restarting.is_set():  # new files (update, rollback) or a new port: come back
         srv.server_close()
         store.db.close()
-        print(time.strftime("%Y-%m-%d %H:%M:%S"), " restarting after update", flush=True)
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), " restarting", flush=True)
         if os.name == "nt":
             subprocess.Popen([sys.executable] + sys.argv, close_fds=True,
                              creationflags=0x00000008 | 0x00000200)
         else:
             os.execv(sys.executable, [sys.executable] + sys.argv)
-
 
 if __name__ == "__main__":
     main()

@@ -108,7 +108,15 @@ function Install-ClaudeIoMeter {
             Info "stopping running server (pid $($p.ProcessId))"
             Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         }
+        Stop-IoMeterTray
         if ($procs) { Start-Sleep -Milliseconds 700 }
+    }
+
+    function Stop-IoMeterTray {
+        # the tray icon is a hidden powershell.exe running app\tray.ps1; the new server starts a fresh one
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine -like "*$AppDir*tray.ps1*" } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 
     function Test-PortFree($p) {

@@ -3,6 +3,41 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## v0.5.0 — 2026-12-17
+
+**Alerts and forecasts**
+- Desktop notifications when the 5-hour or 7-day limit passes 80% and 95% (adjustable),
+  once per window and account. Windows, macOS and Linux (`notify-send`).
+- A pace forecast: *at this pace you'll hit the 5-hour limit in 25m*. It's on the
+  dashboard meters, in the status line (`5h 72% ⚠35m`), and sends a notification when
+  the limit is less than 30 minutes away and comes before the reset.
+- A note when a window you were warned about resets.
+- Windows tray icon with the fullest 5-hour window as a ring and percentage, per-account
+  numbers on hover, and shortcuts to the dashboard, Updates and Settings.
+
+**Where the tokens go**
+- Most expensive prompts: the requests each prompt caused, their tokens and cost. Click
+  one to open its session.
+- Cached % for each session, tips for sessions that re-read a huge context or keep
+  losing their cache, and a `/compact?` hint in the status line at 80% context.
+- Health warnings: a profile whose status line reports but whose telemetry is missing,
+  an account key that never sent data, an account that went quiet, a failed update.
+
+**Dashboard**
+- Settings: alerts, status line parts and compact mode (with a live preview, applied to
+  every connected computer), history length, port (Windows install), tray icon.
+- Backups: weekly automatic snapshots, download, save, and restore from a saved backup
+  or a file. Restoring saves the current state first.
+- Custom date range and CSV export.
+- Installs to a phone's home screen and remembers its key. Settings → Phone walks
+  through private access from anywhere with `tailscale serve`.
+- Roll back to the previous version from Updates. Automatic updates then skip the
+  version you left.
+
+**Fixes**
+- The newest 5-hour and 7-day values are tracked separately, so a status line update
+  that carries only one window no longer blanks the other.
+
 ## v0.4.0 — 2026-12-12
 
 The first release. Install on Windows with one line:

@@ -72,6 +72,94 @@ jobs:
           $s = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
           if ($s.statusLine.command -notlike '*statusline.py*') { throw 'update lost the status line' }
 
+      - name: Tray, settings, backups, port change and rollback
+        shell: powershell
+        run: |
+          trap { Write-Host "::error title=v0.5 features::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $py = Join-Path $root 'python\python.exe'
+          $acc = Get-Content (Join-Path $root 'data\accounts.json') -Raw | ConvertFrom-Json
+          $tok = ($acc.tokens.PSObject.Properties | Where-Object { $_.Value.admin -eq $true } | Select-Object -First 1).Name
+          if (-not $tok) { throw 'no admin key in accounts.json' }
+          $H = @{ Authorization = "Bearer $tok" }
+          function Api($method, $path, $body, $port = 8787) {
+            $req = @{ Uri = "http://127.0.0.1:$port$path"; Method = $method; Headers = $H }
+            if ($null -ne $body) { $req.Body = ($body | ConvertTo-Json -Depth 5 -Compress); $req.ContentType = 'application/json' }
+            Invoke-RestMethod @req
+          }
+          function Wait-Restart($before, $port = 8787) {
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep 1
+              try { $h = Invoke-RestMethod "http://127.0.0.1:$port/healthz" -TimeoutSec 2; if ($h.started -ne $before) { return $h } } catch { }
+            }
+            throw "server did not come back on port $port"
+          }
+          function Get-Tray { Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*claude-io-meter*tray.ps1*' } }
+
+          # tray icon: started by the server, and its renderer works
+          for ($i = 0; $i -lt 20 -and -not (Get-Tray); $i++) { Start-Sleep 1 }
+          if (Get-Tray) { 'tray icon is running' } else { Write-Host '::warning title=tray::the tray icon process was not running on the runner (no desktop session?)' }
+          $png = Join-Path $env:RUNNER_TEMP 'tray.png'
+          $env:IOMETER_TRAY_TOKEN = $tok
+          $self = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'app\tray.ps1') -Port 8787 -DataDir (Join-Path $root 'data') -Accounts (Join-Path $root 'data\accounts.json') -SelfTest -OutFile $png | Out-String
+          "tray self-test: $self"
+          $st = $self | ConvertFrom-Json
+          if (-not $st.reached) { throw "tray could not read the server: $self" }
+          if ((Get-Item $png).Length -lt 200) { throw 'tray icon did not render' }
+
+          # settings
+          $s = Api GET /api/admin/settings
+          if (-not $s.port_editable) { throw 'port should be editable on the Windows install' }
+          if (-not $s.tray.available) { throw 'tray should be available' }
+          "notifier: $($s.notifier)"
+          $n = Api POST /api/admin/alerts/test @{}
+          if ($n.ok) { "test notification sent via $($n.method)" } else { Write-Host "::notice title=notification::test notification did not show on the runner: $($n.error)" }
+          $null = Api POST /api/admin/settings @{ statusline = @{ compact = $true } }
+          $reply = Invoke-RestMethod http://127.0.0.1:8787/ingest/statusline -Method Post -ContentType 'application/json' -Headers $H -Body '{"session_id":"ci-2"}'
+          if (-not $reply.prefs.compact) { throw 'status line reply is missing the preferences' }
+
+          # backups
+          $zip = Join-Path $env:RUNNER_TEMP 'backup.zip'
+          Invoke-WebRequest http://127.0.0.1:8787/api/admin/backup.zip -Headers $H -OutFile $zip -UseBasicParsing
+          if ((Get-Item $zip).Length -lt 1000) { throw 'backup is too small' }
+          $b = Api POST /api/admin/backups @{}
+          $r = Api POST /api/admin/restore @{ name = $b.created }
+          "restored backup with $($r.requests) requests"
+
+          # port change: server, autostart, profile and status line all follow
+          $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
+          $res = Api POST /api/admin/settings/port @{ port = 8797 }
+          $h = Wait-Restart $before 8797
+          "moved to $($res.url)"
+          if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').ClaudeIoMeter -notlike '*--port 8797*') { throw 'autostart still has the old port' }
+          $cs = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
+          if ($cs.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT -ne 'http://127.0.0.1:8797/v1/logs') { throw "profile still points at $($cs.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }
+          $client = Join-Path $root 'data\clients\ci.json'
+          $line = '{"session_id":"ci-3","model":{"display_name":"Opus"},"context_window":{"used_percentage":12}}' | & $py (Join-Path $root 'app\statusline.py') --config $client 2>&1 | Out-String
+          if ($line -notlike '*Opus*') { throw "status line broke after the move: $line" }
+          $res = Api POST /api/admin/settings/port @{ port = 8787 } 8797
+          $null = Wait-Restart $h.started 8787
+          'moved back to 8787'
+
+          # rollback: pretend the previous version was 0.0.1
+          $prev = Join-Path $root 'app.previous'
+          Copy-Item -Recurse (Join-Path $root 'app') $prev
+          Set-Content -Path (Join-Path $prev 'VERSION') -Value '0.0.1' -Encoding ASCII
+          $u = Api GET /api/admin/updates
+          if ($u.previous_version -ne '0.0.1') { throw "previous version not detected: $($u.previous_version)" }
+          $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
+          $null = Api POST /api/admin/updates/rollback @{}
+          $h = Wait-Restart $before
+          if ($h.version -ne '0.0.1') { throw "rollback did not take: $($h.version)" }
+          if (Test-Path $prev) { throw 'app.previous was not consumed' }
+          "rolled back to $($h.version); reinstalling this build"
+          & .\install\install.ps1 -SourceDir $PWD -Update
+          if ($global:IoMeterInstallFailed) { throw "reinstall: $global:IoMeterInstallError" }
+          Start-Sleep 2
+          $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
+          $want = (Get-Content .\app\VERSION -Raw).Trim()
+          if ($h.version -ne $want) { throw "expected $want after reinstall, got $($h.version)" }
+
       - name: Uninstall (what Settings > Apps runs)
         shell: powershell
         run: |
@@ -89,6 +177,8 @@ jobs:
           if ($s.PSObject.Properties['statusLine']) { throw 'status line left behind' }
           if ($s.PSObject.Properties['env']) { throw 'env left behind' }
           try { Invoke-RestMethod http://127.0.0.1:8787/healthz -TimeoutSec 3; throw 'server still running' } catch { 'server stopped' }
+          $tray = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*claude-io-meter*tray.ps1*' }
+          if ($tray) { throw 'tray icon still running' }
 
       - name: Logs
         if: always()
