@@ -3,6 +3,26 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## v0.6.0 — 2026-12-17
+
+**Limits from the desktop app and VS Code**
+- A small Claude Code mod, `io-meter`, sends the plan's 5-hour and 7-day limits, the
+  context window's fill and the cost estimate from Claude Code in the desktop app's
+  Code tab, the VS Code extension and `claude -p`. Until now they only came from the
+  terminal's status line. It sends numbers, the model and the project's folder name,
+  never prompts or replies, and does nothing in a terminal.
+- Setup turns it on for each connected profile, and the update turns it on for the
+  profiles you added earlier. Where the `claude` command is installed it's on from the
+  next session; in a desktop-only setup, from the session after next. `-NoMod` or
+  `--no-mod` leaves it out, and the uninstaller removes it.
+- Computers connected through an Accounts link fetch the mod from your server, and keep
+  it in step with the server's version like the status line.
+- CI runs Claude Code's `plugin validate` and `plugin test` on the mod, and checks that
+  the Windows installer turns it on and the uninstaller takes it out.
+
+The web, desktop and mobile chat apps still have no feed: their usage shows up at
+Claude Code's next report.
+
 ## v0.5.3 — 2026-12-17
 
 **Security**

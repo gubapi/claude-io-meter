@@ -7,9 +7,10 @@ calls it, so do the Windows installer and the one-line connect commands for othe
 computers. Stdlib only.
 
     connect.py wire   --server URL --token TOKEN [--account NAME] [--config-dir DIR]
-                      [--no-telemetry] [--no-launcher]
+                      [--no-telemetry] [--no-launcher] [--no-mod]
     connect.py unwire (--config-dir DIR | --account NAME | --all)
     connect.py move   --from URL --to URL        # server moved to another port/host
+    connect.py refresh                           # add the mod to profiles wired earlier
     connect.py list
 
 What "wire" changes in <config-dir>/settings.json (backed up first, once, as
@@ -17,6 +18,12 @@ settings.json.before-io-meter):
   statusLine   -> this folder's statusline.py, reading data/clients/<account>.json
   env          -> OpenTelemetry log export to <server>/v1/logs, unless the profile
                   already exports telemetry elsewhere (left alone, with a warning)
+  extraKnownMarketplaces, enabledPlugins
+               -> the io-meter mod in this folder's mod/, which reports plan limits
+                  from the desktop app's Code tab, VS Code and `claude -p`, where no
+                  status line runs. If the `claude` command is installed it also runs
+                  `claude plugin install`, so the mod is on from the next session;
+                  otherwise Claude Code picks it up on its own after a session starts.
 Plus, for a named account in a non-default config folder, a `claude-<account>`
 command that starts Claude Code with that profile.
 
@@ -31,9 +38,12 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
+import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,6 +51,10 @@ IS_WIN = os.name == "nt"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 OTEL_CONFLICT_KEYS = ("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_ENDPOINT",
                       "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+MOD_MARKET = "claude-io-meter"
+MOD_ID = "io-meter@" + MOD_MARKET
+MOD_FILES = ("mod/.claude-plugin/marketplace.json", "mod/io-meter/.claude-plugin/plugin.json",
+             "mod/io-meter/hooks/hooks.json", "mod/io-meter/hooks/register.js")
 
 
 class ConnectError(Exception):
@@ -233,11 +247,119 @@ def write_launcher(name: str, config_dir: Path, data_dir: Path) -> tuple[Path, b
 
 
 # ---------------------------------------------------------------------------
+# the io-meter mod (limits from the desktop app, VS Code and claude -p)
+# ---------------------------------------------------------------------------
+def mod_dir() -> Path:
+    return HERE / "mod"
+
+
+def ensure_mod(server: str) -> Path:
+    """The mod's folder next to this script; on a connected computer, fetched from the server."""
+    d = mod_dir()
+    missing = [f for f in MOD_FILES if not (HERE / f).is_file()]
+    for f in missing:
+        with urllib.request.urlopen(f"{server}/dist/{f}", timeout=10) as r:
+            body = r.read()
+        target = HERE / f
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".new")
+        tmp.write_bytes(body)
+        os.replace(tmp, target)
+    return d
+
+
+def find_claude() -> str | None:
+    """The `claude` command-line tool, if it's installed. Desktop-only setups have none."""
+    forced = os.environ.get("IOMETER_CLAUDE")  # a path, or "none" to never run it
+    if forced is not None:
+        return forced if forced.lower() != "none" and Path(forced).is_file() else None
+    found = shutil.which("claude")
+    if found:
+        return found
+    home = Path.home()
+    for c in ([home / ".local/bin/claude.exe", Path(os.environ.get("APPDATA", home)) / "npm/claude.cmd"]
+              if IS_WIN else [home / ".local/bin/claude", home / ".claude/local/claude",
+                              Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")]):
+        if c.is_file():
+            return str(c)
+    return None
+
+
+def run_claude(cli: str, args: list, config_dir: Path, timeout=90) -> tuple[bool, str]:
+    env = dict(os.environ)
+    if same_dir(config_dir, Path.home() / ".claude"):
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    try:
+        r = subprocess.run([cli, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=0x08000000 if IS_WIN else 0)  # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    out = (r.stdout or "") + (r.stderr or "")
+    return r.returncode == 0, out.strip().splitlines()[-1] if out.strip() else ""
+
+
+def enable_mod(settings: dict, record: dict, prev: dict | None) -> None:
+    """Declare the mod's folder as a marketplace and turn the plugin on, in settings.json."""
+    path = str(mod_dir())
+    old = (prev or {}).get("mod") or {}
+    record["mod"] = {
+        "marketplacePath": path,
+        "hadMarketplaces": old.get("hadMarketplaces", isinstance(settings.get("extraKnownMarketplaces"), dict)),
+        "hadEnabledPlugins": old.get("hadEnabledPlugins", isinstance(settings.get("enabledPlugins"), dict)),
+        "installed": bool(old.get("installed")),
+    }
+    mk = settings.get("extraKnownMarketplaces")
+    if not isinstance(mk, dict):
+        mk = settings["extraKnownMarketplaces"] = {}
+    mk[MOD_MARKET] = {"source": {"source": "directory", "path": path}}
+    ep = settings.get("enabledPlugins")
+    if not isinstance(ep, dict):
+        ep = settings["enabledPlugins"] = {}
+    ep[MOD_ID] = True
+
+
+def install_mod(config_dir: Path, record: dict) -> str:
+    """Register it now with the claude CLI when there is one. Returns 'installed' or 'next-session'."""
+    cli = find_claude()
+    if not cli:
+        return "next-session"
+    ok, _ = run_claude(cli, ["plugin", "marketplace", "add", str(mod_dir())], config_dir)
+    if ok:
+        ok, _ = run_claude(cli, ["plugin", "install", MOD_ID], config_dir)
+    if ok:
+        record["mod"]["installed"] = True
+        return "installed"
+    return "next-session"
+
+
+def disable_mod(settings: dict, mod: dict) -> bool:
+    changed = False
+    mk = settings.get("extraKnownMarketplaces")
+    if isinstance(mk, dict) and MOD_MARKET in mk:
+        src = (mk[MOD_MARKET] or {}).get("source") or {}
+        if not src.get("path") or same_dir(src.get("path"), mod.get("marketplacePath") or mod_dir()):
+            del mk[MOD_MARKET]
+            changed = True
+        if not mk and not mod.get("hadMarketplaces"):
+            settings.pop("extraKnownMarketplaces", None)
+    ep = settings.get("enabledPlugins")
+    if isinstance(ep, dict) and MOD_ID in ep:
+        del ep[MOD_ID]
+        changed = True
+        if not ep and not mod.get("hadEnabledPlugins"):
+            settings.pop("enabledPlugins", None)
+    return changed
+
+
+# ---------------------------------------------------------------------------
 # wire / unwire
 # ---------------------------------------------------------------------------
 def wire(server: str, token: str, account: str | None = None, config_dir=None,
          data_dir=None, python: str | None = None, statusline=None,
-         telemetry: bool = True, launcher: bool | None = None) -> dict:
+         telemetry: bool = True, launcher: bool | None = None, mod: bool = True) -> dict:
     server = server.rstrip("/")
     if account and not NAME_RE.match(account):
         raise ConnectError("account names use letters, digits, '.', '_' or '-' (max 40)")
@@ -336,7 +458,23 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
     if not env and not record["hadEnv"]:
         settings.pop("env", None)
 
+    # the mod, for the desktop app, VS Code and claude -p
+    mod_state = None
+    if mod:
+        try:
+            ensure_mod(server)
+            enable_mod(settings, record, prev)
+            mod_state = "on"
+        except Exception as e:
+            warnings.append(f"skipped the desktop app / VS Code mod ({e})")
+    else:
+        record["modOptOut"] = True
+        if prev and prev.get("mod"):
+            disable_mod(settings, prev["mod"])
+
     write_json(settings_path, settings)
+    if mod_state:
+        mod_state = install_mod(config_dir, record)
 
     # launcher
     launch = None
@@ -356,7 +494,7 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
     save_profiles(data_dir, profiles)
     return {"ok": True, "account": account, "configDir": str(config_dir),
             "settingsPath": str(settings_path), "telemetry": telemetry_on,
-            "launcher": launch, "warnings": warnings}
+            "launcher": launch, "mod": mod_state, "warnings": warnings}
 
 
 def _remove_launcher(path, data_dir: Path) -> None:
@@ -375,10 +513,17 @@ def unwire_record(rec: dict, data_dir: Path) -> list:
     """Undo one profile. Returns notes."""
     notes = []
     path = Path(rec.get("settingsPath") or "")
+    mod = rec.get("mod")
+    if mod and mod.get("installed"):
+        cli = find_claude()
+        if cli:  # it edits settings.json too, so before we read it
+            cfg = Path(rec.get("claudeDir") or path.parent)
+            run_claude(cli, ["plugin", "uninstall", MOD_ID], cfg)
+            run_claude(cli, ["plugin", "marketplace", "remove", MOD_MARKET], cfg)
     if path.is_file():
         try:
             settings = read_json(path, {})
-            changed = False
+            changed = bool(mod) and disable_mod(settings, mod)
             sl = settings.get("statusLine")
             cmd = sl.get("command") if isinstance(sl, dict) else None
             if cmd and (cmd == rec.get("statusLineCommand") or is_ours(cmd)):
@@ -428,6 +573,34 @@ def unwire(config_dir=None, account=None, all_profiles=False, data_dir=None) -> 
     if all_profiles and IS_WIN:
         remove_from_path(bin_dir(data_dir))
     return {"ok": True, "removed": [p.get("claudeDir") for p in hit], "notes": notes}
+
+
+def refresh(data_dir=None) -> dict:
+    """
+    Bring profiles that an older version wired up to date: add the mod where it's
+    missing (unless it was turned off with --no-mod). Safe to run any number of times.
+    """
+    data_dir = expand(data_dir) if data_dir else default_data_dir()
+    profiles = load_profiles(data_dir)
+    updated, notes = [], []
+    for rec in profiles:
+        if rec.get("mod") or rec.get("modOptOut"):
+            continue
+        path = Path(rec.get("settingsPath") or "")
+        try:
+            settings = read_json(path, None) if path.is_file() else None
+            sl = settings.get("statusLine") if isinstance(settings, dict) else None
+            if not (isinstance(sl, dict) and is_ours(sl.get("command"))):
+                continue  # not ours any more: leave it be
+            ensure_mod(rec.get("server") or "")
+            enable_mod(settings, rec, None)
+            write_json(path, settings)
+            install_mod(Path(rec.get("claudeDir") or path.parent), rec)
+            updated.append(rec.get("claudeDir"))
+        except Exception as e:
+            notes.append(f"{rec.get('claudeDir')}: {e}")
+    save_profiles(data_dir, profiles)
+    return {"ok": True, "updated": updated, "notes": notes}
 
 
 def move(old: str, new: str, data_dir=None) -> dict:
@@ -481,6 +654,8 @@ def main(argv=None):
     w.add_argument("--config-dir")
     w.add_argument("--python")
     w.add_argument("--no-telemetry", action="store_true")
+    w.add_argument("--no-mod", action="store_true",
+                   help="skip the mod that reports limits from the desktop app and VS Code")
     g = w.add_mutually_exclusive_group()
     g.add_argument("--launcher", dest="launcher", action="store_true", default=None)
     g.add_argument("--no-launcher", dest="launcher", action="store_false")
@@ -496,16 +671,20 @@ def main(argv=None):
     m.add_argument("--to", dest="new", required=True)
 
     sub.add_parser("list")
+    sub.add_parser("refresh", help="add what newer versions wire (the mod) to profiles wired earlier")
     args = ap.parse_args(argv)
 
     try:
         if args.cmd == "wire":
             res = wire(args.server, args.token, args.account, args.config_dir, args.data_dir,
-                       args.python, telemetry=not args.no_telemetry, launcher=args.launcher)
+                       args.python, telemetry=not args.no_telemetry, launcher=args.launcher,
+                       mod=not args.no_mod)
         elif args.cmd == "unwire":
             res = unwire(args.config_dir, args.account, args.all, args.data_dir)
         elif args.cmd == "move":
             res = move(args.old, args.new, args.data_dir)
+        elif args.cmd == "refresh":
+            res = refresh(args.data_dir)
         else:
             dd = expand(args.data_dir) if args.data_dir else default_data_dir()
             res = {"ok": True, "profiles": load_profiles(dd)}
@@ -523,6 +702,9 @@ def main(argv=None):
         print(f"Connected {res['configDir']}{who}.")
         print("  status line: on")
         print(f"  per-request token counts: {'on' if res['telemetry'] else 'off'}")
+        print("  limits from the desktop app and VS Code: " + {
+            "installed": "on", "next-session": "on after the next Claude Code session starts",
+        }.get(res.get("mod"), "off"))
         if res["launcher"]:
             fresh = "open a new terminal, then " if not res["launcher"]["on_path"] else ""
             print(f"  start it with: {fresh}{res['launcher']['command']}   (first time: /login with that account)")
@@ -533,6 +715,10 @@ def main(argv=None):
         print("Disconnected: " + (", ".join(res["removed"]) or "nothing to do"))
     elif args.cmd == "move":
         print("Moved: " + (", ".join(res["moved"]) or "nothing to do"))
+    elif args.cmd == "refresh":
+        print("Updated: " + (", ".join(res["updated"]) or "nothing to do"))
+        for n in res["notes"]:
+            print(f"  note: {n}")
     else:
         for p in res["profiles"]:
             print(f"{p.get('account') or '(default)':<16} {p.get('claudeDir')}  -> {p.get('server')}")

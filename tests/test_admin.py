@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("IOMETER_CLAUDE", "none")  # never run a real `claude` from tests
 sys.path.insert(0, str(ROOT / "app"))
 
 import server  # noqa: E402

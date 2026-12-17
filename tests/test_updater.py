@@ -400,7 +400,11 @@ class FollowServerTest(unittest.TestCase):
                 self.wfile.write(b"{}")
 
             def do_GET(self):
-                body = files.get(self.path.rsplit("/", 1)[1], "").encode()
+                name = self.path.split("/dist/", 1)[1]
+                if name.startswith("mod/"):
+                    body = (ROOT / "app" / name).read_bytes()
+                else:
+                    body = files.get(name, "").encode()
                 self.send_response(200 if body else 404)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -423,6 +427,7 @@ class FollowServerTest(unittest.TestCase):
                 self.assertEqual((app / "VERSION").read_text(encoding="utf-8").strip(), "9.9.9")
                 self.assertTrue((app / "statusline.py").read_text(encoding="utf-8").endswith("# v9\n"))
                 self.assertTrue((app / "connect.py").exists())
+                self.assertTrue((app / "mod" / "io-meter" / "hooks" / "register.js").exists())
         finally:
             srv.shutdown()
             srv.server_close()

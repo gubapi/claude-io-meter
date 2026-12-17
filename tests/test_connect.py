@@ -23,8 +23,12 @@ class ConnectTest(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, env, clear=False)
         self.env.start()
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        # no `claude` CLI unless a test provides one
+        self.cli = mock.patch.object(connect, "find_claude", return_value=None)
+        self.cli.start()
 
     def tearDown(self):
+        self.cli.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -101,6 +105,129 @@ class ConnectTest(unittest.TestCase):
                          "http://127.0.0.1:8899/v1/logs")
         self.assertEqual(json.loads((self.data / "clients" / "b.json").read_text(encoding="utf-8"))["url"],
                          "http://127.0.0.1:8899")
+
+    def test_mod_is_declared_and_removed(self):
+        d = self.home / ".claude"
+        d.mkdir()
+        (d / "settings.json").write_text(json.dumps({
+            "extraKnownMarketplaces": {"team": {"source": {"source": "github", "repo": "acme/plugins"}}},
+            "enabledPlugins": {"fmt@team": True}}))
+        res = self.wire(config_dir=d)
+        self.assertEqual(res["mod"], "next-session")  # no claude CLI here
+        s = self.settings()
+        self.assertEqual(s["extraKnownMarketplaces"]["claude-io-meter"],
+                         {"source": {"source": "directory", "path": str(connect.mod_dir())}})
+        self.assertIn("team", s["extraKnownMarketplaces"])
+        self.assertEqual(s["enabledPlugins"], {"fmt@team": True, "io-meter@claude-io-meter": True})
+        for f in connect.MOD_FILES:
+            self.assertTrue((ROOT / "app" / f).is_file(), f)
+        connect.unwire(config_dir=d, data_dir=self.data)
+        s = self.settings()
+        self.assertEqual(list(s["extraKnownMarketplaces"]), ["team"])
+        self.assertEqual(s["enabledPlugins"], {"fmt@team": True})
+
+    def test_no_mod(self):
+        res = self.wire(config_dir=self.home / ".claude")
+        self.assertIn("enabledPlugins", self.settings())
+        res = self.wire(config_dir=self.home / ".claude", mod=False)  # turning it off later
+        self.assertIsNone(res["mod"])
+        self.assertNotIn("enabledPlugins", self.settings())
+        self.assertNotIn("extraKnownMarketplaces", self.settings())
+
+    def test_mod_installed_with_the_claude_cli(self):
+        calls = []
+
+        def fake_run(cli, args, config_dir, timeout=90):
+            calls.append((args, Path(config_dir)))
+            return True, "ok"
+        prof = self.home / ".claude-work"
+        with mock.patch.object(connect, "find_claude", return_value="/usr/bin/claude"), \
+                mock.patch.object(connect, "run_claude", side_effect=fake_run):
+            res = self.wire(account="work", config_dir=prof)
+            self.assertEqual(res["mod"], "installed")
+            self.assertEqual([c[0] for c in calls], [["plugin", "marketplace", "add", str(connect.mod_dir())],
+                                                     ["plugin", "install", "io-meter@claude-io-meter"]])
+            self.assertEqual(calls[0][1], prof.resolve())
+            calls.clear()
+            connect.unwire(account="work", data_dir=self.data)
+            self.assertEqual([c[0] for c in calls], [["plugin", "uninstall", "io-meter@claude-io-meter"],
+                                                     ["plugin", "marketplace", "remove", "claude-io-meter"]])
+        self.assertNotIn("enabledPlugins", self.settings(".claude-work"))
+
+    def test_run_claude_sets_the_profile(self):
+        if os.name == "nt":
+            self.skipTest("uses a shell script as the fake CLI")
+        fake = Path(self.tmp.name) / "claude"
+        out = Path(self.tmp.name) / "seen.txt"
+        fake.write_text(f'#!/bin/sh\necho "$CLAUDE_CONFIG_DIR|$*" >> "{out}"\necho done\n')
+        fake.chmod(0o755)
+        ok, last = connect.run_claude(str(fake), ["plugin", "list"], self.home / ".claude-x")
+        self.assertTrue(ok)
+        self.assertEqual(last, "done")
+        connect.run_claude(str(fake), ["plugin", "list"], self.home / ".claude")
+        lines = out.read_text().splitlines()
+        self.assertEqual(lines[0], f"{self.home / '.claude-x'}|plugin list")
+        self.assertEqual(lines[1], "|plugin list")  # the default profile: no CLAUDE_CONFIG_DIR
+
+    def test_ensure_mod_fetches_from_the_server(self):
+        import shutil
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        served = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                name = self.path[len("/dist/"):]
+                served.append(name)
+                body = (ROOT / "app" / name).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            here = Path(self.tmp.name) / "client-app"
+            here.mkdir()
+            shutil.copy(ROOT / "app" / "connect.py", here)
+            with mock.patch.object(connect, "HERE", here), \
+                    mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+                d = connect.ensure_mod(f"http://127.0.0.1:{srv.server_address[1]}")
+                self.assertEqual(d, here / "mod")
+                self.assertEqual(sorted(served), sorted(connect.MOD_FILES))
+                self.assertEqual((here / "mod/io-meter/hooks/register.js").read_bytes(),
+                                 (ROOT / "app/mod/io-meter/hooks/register.js").read_bytes())
+                served.clear()
+                connect.ensure_mod("http://127.0.0.1:1")  # all there: nothing fetched
+                self.assertEqual(served, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_refresh_adds_the_mod_to_older_profiles(self):
+        self.wire(account="old", config_dir=self.home / ".claude-old")
+        self.wire(account="optout", config_dir=self.home / ".claude-optout", mod=False)
+        # make "old" look like a profile wired by v0.5: no mod record, no mod keys
+        profiles = connect.load_profiles(self.data)
+        for p in profiles:
+            if p["account"] == "old":
+                p.pop("mod")
+        connect.save_profiles(self.data, profiles)
+        s = self.settings(".claude-old")
+        s.pop("extraKnownMarketplaces")
+        s.pop("enabledPlugins")
+        (self.home / ".claude-old" / "settings.json").write_text(json.dumps(s))
+
+        res = connect.refresh(self.data)
+        self.assertEqual(res["updated"], [str((self.home / ".claude-old").resolve())])
+        self.assertIn("io-meter@claude-io-meter", self.settings(".claude-old")["enabledPlugins"])
+        self.assertNotIn("enabledPlugins", self.settings(".claude-optout"))
+        self.assertEqual(connect.refresh(self.data)["updated"], [])  # nothing left to do
+        connect.unwire(all_profiles=True, data_dir=self.data)
+        self.assertNotIn("enabledPlugins", self.settings(".claude-old"))
 
     def test_bad_inputs(self):
         with self.assertRaises(connect.ConnectError):

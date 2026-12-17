@@ -1,0 +1,12 @@
+{
+  "name": "claude-io-meter",
+  "owner": { "name": "claude-io-meter" },
+  "description": "The Claude I/O Meter mod, installed by claude-io-meter's setup",
+  "plugins": [
+    {
+      "name": "io-meter",
+      "source": "./io-meter",
+      "description": "Sends Claude Code's plan limits, context fill and cost estimate to your Claude I/O Meter from the desktop app, VS Code and claude -p"
+    }
+  ]
+}

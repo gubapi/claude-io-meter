@@ -42,6 +42,7 @@ param(
     [string]$Token = $env:IOMETER_CONNECT_TOKEN,
     [switch]$NoTelemetryConfig = ($env:IOMETER_NO_TELEMETRY -eq '1'),
     [switch]$NoLauncher = ($env:IOMETER_NO_LAUNCHER -eq '1'),
+    [switch]$NoMod = ($env:IOMETER_NO_MOD -eq '1'),
     [switch]$SkipClaudeConfig = ($env:IOMETER_SKIP_CLAUDE -eq '1'),
     [string]$AutoUpdate = $env:IOMETER_AUTO_UPDATE,
     [switch]$Update
@@ -320,10 +321,16 @@ function Install-ClaudeIoMeter {
         }
         if ($NoTelemetryConfig) { $wireArgs += '--no-telemetry' }
         if ($NoLauncher) { $wireArgs += '--no-launcher' }
+        if ($NoMod) { $wireArgs += '--no-mod' }
         $out = (& $PyExe @wireArgs 2>&1 | Out-String).Trim()
         $code = $LASTEXITCODE
         if ($out) { $out -split "`n" | ForEach-Object { Info $_.TrimEnd() } }
         if ($code -ne 0) { throw "Couldn't connect the Claude Code profile: $out" }
+        if (-not $NoMod) {
+            # profiles connected by an earlier version (Accounts) get the mod too
+            $ref = (& $PyExe $connectPy --data-dir $DataDir refresh 2>&1 | Out-String).Trim()
+            if ($ref -and $ref -notlike '*nothing to do*') { $ref -split "`n" | ForEach-Object { Info $_.TrimEnd() } }
+        }
     }
 
     # ------------------------------------------------------------------ 6. shortcut + Apps entry

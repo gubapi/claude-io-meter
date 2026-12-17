@@ -10,6 +10,7 @@ def annotate(title, text):
 
 
 def main():
+    os.environ.setdefault("IOMETER_CLAUDE", "none")  # tests never run a real `claude`
     suite = unittest.defaultTestLoader.discover("tests")
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if os.environ.get("GITHUB_ACTIONS"):

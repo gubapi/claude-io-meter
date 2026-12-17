@@ -1,0 +1,7 @@
+{
+  "name": "io-meter",
+  "description": "Sends Claude Code's plan limits, context fill and cost estimate to your Claude I/O Meter from the desktop app's Code tab, the VS Code extension and claude -p, where no status line runs",
+  "author": { "name": "claude-io-meter", "url": "https://github.com/gubapi/claude-io-meter" },
+  "homepage": "https://github.com/gubapi/claude-io-meter#limits-from-the-desktop-app-and-vs-code",
+  "license": "MIT"
+}

@@ -93,6 +93,8 @@ DIST_FILES = {
     "VERSION": [HERE / "VERSION"],
     "install.ps1": [HERE.parent / "install" / "install.ps1", HERE.parent / "install.ps1"],
     "uninstall.ps1": [HERE.parent / "install" / "uninstall.ps1", HERE.parent / "uninstall.ps1"],
+    **{f: [HERE / f] for f in ("mod/.claude-plugin/marketplace.json", "mod/io-meter/.claude-plugin/plugin.json",
+                               "mod/io-meter/hooks/hooks.json", "mod/io-meter/hooks/register.js")},
 }
 INSTALLER_URL = "https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1"
 LIMIT_SAMPLE_EVERY = 60  # seconds between unchanged rate-limit samples

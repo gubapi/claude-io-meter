@@ -134,6 +134,12 @@ foreach ($pr in $profiles) {
             }
         }
 
+        # the io-meter mod: our marketplace entry and the plugin switch
+        $mk = Get-Prop $settings 'extraKnownMarketplaces'
+        if ($mk -and (Get-Prop $mk 'claude-io-meter')) { $mk.PSObject.Properties.Remove('claude-io-meter'); $changed = $true }
+        $ep = Get-Prop $settings 'enabledPlugins'
+        if ($ep -and $ep.PSObject.Properties['io-meter@claude-io-meter']) { $ep.PSObject.Properties.Remove('io-meter@claude-io-meter'); $changed = $true }
+
         if ($changed) {
             $json = $settings | ConvertTo-Json -Depth 32
             [IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))

@@ -30,9 +30,11 @@ Other environment variables:
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -283,6 +285,11 @@ def forward(p, settings):
 SYNC_EVERY = 6 * 3600
 
 
+# the io-meter mod for the desktop app and VS Code (kept in step with connect.py's list)
+MOD_FILES = ("mod/.claude-plugin/marketplace.json", "mod/io-meter/.claude-plugin/plugin.json",
+             "mod/io-meter/hooks/hooks.json", "mod/io-meter/hooks/register.js")
+
+
 def follow_server(settings, server_version, opener):
     """
     On a computer connected to someone else's server (no server.py here), keep
@@ -302,16 +309,31 @@ def follow_server(settings, server_version, opener):
     if marker.exists() and time.time() - marker.stat().st_mtime < SYNC_EVERY:
         return
     marker.touch()
-    for name in ("statusline.py", "connect.py", "VERSION"):
-        with opener.open(f"{settings['url']}/dist/{name}", timeout=3) as r:
-            body = r.read()
+    for name in ("statusline.py", "connect.py", *MOD_FILES, "VERSION"):
+        try:
+            with opener.open(f"{settings['url']}/dist/{name}", timeout=3) as r:
+                body = r.read()
+        except urllib.error.HTTPError:
+            if name in MOD_FILES:
+                continue  # an older server without the mod
+            raise
         if not body:
             return
         if name.endswith(".py"):
             compile(body.decode("utf-8"), name, "exec")  # don't install something broken
-        tmp = here / (name + ".new")
+        target = here / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".new")
         tmp.write_bytes(body)
-        os.replace(tmp, here / name)
+        os.replace(tmp, target)
+    if (here / "connect.py").exists():  # new versions can wire more (the mod): add it
+        try:
+            subprocess.Popen([sys.executable, str(here / "connect.py"), "refresh"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True,
+                             creationflags=0x08000000 if os.name == "nt" else 0)
+        except OSError:
+            pass
 
 
 def main():

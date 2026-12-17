@@ -27,6 +27,7 @@ stores everything in a local SQLite file, and installs on Windows with one line.
 - [Install on Windows](#install-on-windows)
 - [Uninstall](#uninstall)
 - [Multiple accounts](#multiple-accounts)
+- [Limits from the desktop app and VS Code](#limits-from-the-desktop-app-and-vs-code)
 - [Alerts and forecasts](#alerts-and-forecasts)
 - [Finding what costs the most](#finding-what-costs-the-most)
 - [Settings, backups and export](#settings-backups-and-export)
@@ -51,6 +52,8 @@ stores everything in a local SQLite file, and installs on Windows with one line.
   ```
   [work] Opus │ ctx 34% │ 5h 23% ↻2h10m │ 7d 41% ↻3d11h │ last ↑1.2k+48.0kc ↓850
   ```
+  They stay current from the desktop app's Code tab and VS Code too, through a small
+  Claude Code mod that setup turns on.
 - **Alerts before you hit a limit**: a desktop notification at 80% and 95% (you pick),
   a warning when your current pace reaches the 5-hour limit before it resets, and a
   note when it resets. The forecast shows in the status line too: `5h 72% ⚠35m`.
@@ -141,6 +144,7 @@ Or invoke the script as a script block to use normal parameters:
 | `-NoTelemetryConfig` | `IOMETER_NO_TELEMETRY=1` | off | status line only |
 | `-SkipClaudeConfig` | `IOMETER_SKIP_CLAUDE=1` | off | don't touch Claude Code settings at all |
 | `-NoLauncher` | `IOMETER_NO_LAUNCHER=1` | off | don't create a `claude-<account>` command |
+| `-NoMod` | `IOMETER_NO_MOD=1` | off | don't turn on the [mod](#limits-from-the-desktop-app-and-vs-code) for the desktop app and VS Code |
 | `-SourceDir` | `IOMETER_SOURCE` | none | install from a local checkout |
 | `-ServerUrl`, `-Token` | `IOMETER_SERVER`, `IOMETER_CONNECT_TOKEN` | none | connect mode: set up this computer against an existing server (the dashboard writes this command for you) |
 </details>
@@ -224,6 +228,39 @@ On Windows the installer takes `-Account work -ClaudeConfigDir "$HOME\.claude-wo
 
 > **Fair use:** tracking several accounts you're entitled to use is fine. Using several
 > accounts to get around usage limits is not allowed by Anthropic's usage policy.
+
+## Limits from the desktop app and VS Code
+
+Claude Code reports your plan limits through its status line, which only runs in a
+terminal. To get them from Claude Code in the **desktop app's Code tab**, the **VS Code
+extension** and **`claude -p`** runs as well, setup turns on a small
+[Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview) named
+`io-meter`. After each turn it sends the same figures the status line does: the 5-hour
+and 7-day limits, the context window's fill, the session's cost estimate, the model,
+and the project's folder name. In a terminal it does nothing, since the status line
+already reports there.
+
+- **How it's installed**: the mod lives in the app folder (`app/mod`). Setup lists that
+  folder in the profile's `settings.json` (`extraKnownMarketplaces` and
+  `enabledPlugins`), and if the `claude` command is installed, it also runs
+  `claude plugin install io-meter@claude-io-meter`. Without the command (a desktop-only
+  setup), Claude Code picks the mod up by itself once a session has started, so it's on
+  from the session after that. Claude Code loads it straight from the app folder, so it
+  updates with the app.
+- **Where it sends**: to the server the profile is connected to, found through the
+  status line's config file. A profile that isn't connected makes it do nothing.
+- **What it can do**: run `claude plugin validate app/mod/io-meter` to see the list.
+  It reads settings and one config file, asks Claude Code for the session's figures and
+  makes one HTTP request per report. It never sees or sends prompts or replies.
+- **Turn it off**: install with `-NoMod` (or `IOMETER_NO_MOD=1`), run
+  `connect.py wire ... --no-mod`, or disable it in Claude Code's `/plugin` panel.
+- **Organizations**: an administrator can stop mods that users install
+  (`allowManagedModsOnly`). The mod then doesn't load, and limits come from the
+  terminal only, as before.
+
+Claude in the web, desktop and mobile chat apps still has no feed like this, so
+usage there shows up at Claude Code's next report. See
+[the troubleshooting note](#troubleshooting).
 
 ## Alerts and forecasts
 
@@ -363,7 +400,7 @@ Download a release and run the server:
 
 ```bash
 mkdir claude-io-meter && cd claude-io-meter
-curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.5.3.tar.gz | tar xz --strip-components=1
+curl -fsSL https://github.com/gubapi/claude-io-meter/archive/refs/tags/v0.6.0.tar.gz | tar xz --strip-components=1
 python3 app/server.py                # http://127.0.0.1:8787
 python3 tools/fake_feed.py --multi   # optional: demo data
 ```
@@ -401,18 +438,21 @@ the traffic leaves your LAN.
 flowchart LR
     subgraph cc["Claude Code (each profile)"]
         otel["OpenTelemetry events<br/>claude_code.api_request"]
-        sl["Status line JSON<br/>context %, 5h / 7d limits"]
+        sl["Status line JSON<br/>context %, 5h / 7d limits<br/>(terminal)"]
+        mod["io-meter mod<br/>the same figures<br/>(desktop app, VS Code, -p)"]
     end
     sl --> py["statusline.py<br/>renders meter, trims payload"]
     otel -- "POST /v1/logs<br/>(OTLP http/json)" --> srv
     py -- "POST /ingest/statusline" --> srv
+    mod -- "POST /ingest/statusline" --> srv
     srv["server.py<br/>accounts · SQLite"] --> ui["Dashboard<br/>GET /"]
 ```
 
 | Feed | What it gives | Granularity |
 |---|---|---|
 | **OpenTelemetry events**: Claude Code's built-in [monitoring](https://code.claude.com/docs/en/monitoring-usage) | input, output and cache tokens, model, duration and estimated cost for every API request, subagents included | per request |
-| **Status line**: Claude Code's [status line](https://code.claude.com/docs/en/statusline) JSON | context window %, `rate_limits.five_hour` / `seven_day`, session name | per redraw |
+| **Status line**: Claude Code's [status line](https://code.claude.com/docs/en/statusline) JSON | context window %, `rate_limits.five_hour` / `seven_day`, session name | per redraw, in a terminal |
+| **Mod**: a Claude Code [mod](https://code.claude.com/docs/en/plugins/mods/overview)'s `session.measure` event | the same limits, context fill and cost | after each turn, in the desktop app, VS Code and `-p` |
 
 ## Staying inside Anthropic's terms
 
@@ -423,14 +463,15 @@ both:
 - It **never contacts claude.ai or the Anthropic API**. Data flows from Claude Code to
   your server, never the other way.
 - It **never reads your Claude credentials or OAuth token**.
-- It only uses the two feeds Claude Code documents for this purpose: telemetry export
-  and the status line.
+- It only uses what Claude Code offers for this: telemetry export, the status line,
+  and its plugin system for the mod. The mod reads the figures Claude Code hands every
+  mod and sends them to your server; it makes no requests of its own to Anthropic.
 - **Prompt and response text never reach it.** Claude Code redacts them from
   telemetry by default, the server keeps only token counts, and the status line script
   forwards a folder name, not paths.
 
-The claude.ai web and mobile apps have no equivalent feed, so this project doesn't
-cover them.
+Claude in the web, desktop and mobile chat apps has no equivalent feed, so this project
+doesn't read those. Their usage still counts toward the limits Claude Code reports.
 
 ## Configuration
 
@@ -444,6 +485,7 @@ cover them.
 | `IOMETER_DATA_DIR` / `--data-dir` | `data/` next to `app/` | settings (`config.json`), backups, update state, connected profiles, `claude-<account>` launchers |
 | `IOMETER_RETENTION_DAYS` | `90` | older rows are pruned hourly. **Settings → Data** overrides it |
 | `IOMETER_LOG` / `--log` | none | append output to a file, rotated at 5 MB |
+| `IOMETER_CLAUDE` | the `claude` on PATH | which `claude` command setup uses to install the mod, or `none` to never run one |
 | `-v` | off | log every request |
 
 The status line script reads `--account`, `--url`, `--config <json>`, or the
@@ -501,13 +543,15 @@ with `OTEL_LOGS_EXPORTER=console` to confirm it emits events on your plan.
 Max. Claude Code reports them with each response it gets, so they appear after the
 first message of a session.
 
-**The limits don't move when I use the Claude app.** The Claude apps (web, desktop,
-mobile) share your plan's limits with Claude Code, but they have no feed like Claude
-Code's status line, and reading claude.ai or reusing your sign-in would break
-[Anthropic's terms](#staying-inside-anthropics-terms). So the meters update at Claude
-Code's next request, and that reading includes everything you did in the apps in the
-meantime. Until then each meter says how old its reading is. For the live number, see
-[claude.ai/settings/usage](https://claude.ai/settings/usage).
+**The limits don't move when I use the Claude app.** In the desktop app's **Code** tab
+and in VS Code they should, through the [mod](#limits-from-the-desktop-app-and-vs-code):
+check that `/plugin` lists `io-meter` as enabled, and if it isn't there yet, start one
+more session. Chats in the web, desktop and mobile apps share your plan's limits with
+Claude Code, but they have no feed, and reading claude.ai or reusing your sign-in would
+break [Anthropic's terms](#staying-inside-anthropics-terms). So the meters update at
+Claude Code's next report, and that reading includes everything you did in the chat
+apps in the meantime. Until then each meter says how old its reading is. For the live
+number, see [claude.ai/settings/usage](https://claude.ai/settings/usage).
 
 **"Unauthorized" on the dashboard.** Open it through the Start menu shortcut, or add
 `#token=<admin key>`. The key is in `accounts.json` (on Windows, under `data\`).
@@ -536,22 +580,25 @@ shows what the same usage would cost on the API. Subscriptions aren't billed per
 
 ## Development
 
-CI runs the tests on Linux and Windows, plus a full install, upgrade and uninstall on
-Windows. macOS runs are on hold. Set the repository variable `MACOS_CI` to `true` to
+CI runs the tests on Linux and Windows, a full install, upgrade, self-update and
+uninstall on Windows, and Claude Code's own `plugin validate` and `plugin test` on the
+mod. macOS runs are on hold. Set the repository variable `MACOS_CI` to `true` to
 bring them back.
 
 ```bash
 python3 tools/ci_tests.py                   # all tests (end-to-end against a real server)
 python3 app/server.py -v &                  # run locally
 python3 tools/fake_feed.py --multi          # two simulated accounts
+cd app/mod/io-meter && claude plugin test   # the mod's tests (needs Claude Code)
 ```
 
 ```
 app/        server.py · statusline.py · connect.py · updater.py · dashboard.html · VERSION
             insights.py (forecasts, hints, health, export) · alerts.py · config.py · backup.py
             tray.ps1 (Windows tray icon) · static/ (app icons, manifest, service worker)
+            mod/ (the io-meter Claude Code mod and its one-plugin marketplace, with tests)
 install/    install.ps1 · uninstall.ps1   (Windows, per-user)
-tools/      fake_feed.py (simulated Claude Code data) · ci_tests.py
+tools/      fake_feed.py (simulated Claude Code data) · fake_release.py (CI self-update) · ci_tests.py
 tests/      test_server.py · test_admin.py · test_connect.py · test_updater.py
             test_insights.py · test_settings.py
 .github/    CI on every push · release workflow on v* tags

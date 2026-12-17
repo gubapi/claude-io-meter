@@ -31,6 +31,33 @@ jobs:
           python-version: "3.13"
       - run: python tools/ci_tests.py
 
+  mod:
+    name: Mod (validated and tested by Claude Code)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code && claude --version
+      - name: Validate the plugin and its marketplace
+        run: |
+          claude plugin validate app/mod/io-meter
+          claude plugin validate app/mod
+      - name: Run the mod's tests
+        working-directory: app/mod/io-meter
+        run: claude plugin test
+      - name: Install it from the marketplace into a scratch profile
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude-profile
+        run: |
+          claude plugin marketplace add "$GITHUB_WORKSPACE/app/mod"
+          claude plugin install io-meter@claude-io-meter
+          claude plugin list | tee list.txt
+          grep -q "io-meter@claude-io-meter" list.txt
+          grep -q "Read from: $GITHUB_WORKSPACE/app/mod/io-meter" list.txt
+
   windows-installer:
     name: Windows install / upgrade / uninstall
     runs-on: windows-latest
@@ -54,6 +81,9 @@ jobs:
           if ($s.statusLine.command -notlike '*statusline.py*') { throw 'status line was not set' }
           if ($s.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT -ne 'http://127.0.0.1:8787/v1/logs') { throw 'telemetry was not set' }
           if (-not (Test-Path (Join-Path $root 'bin\claude-ci.cmd'))) { throw 'claude-ci launcher missing' }
+          if ($s.enabledPlugins.'io-meter@claude-io-meter' -ne $true) { throw 'the mod was not turned on' }
+          $mk = $s.extraKnownMarketplaces.'claude-io-meter'.source
+          if ($mk.source -ne 'directory' -or -not (Test-Path (Join-Path $mk.path '.claude-plugin\marketplace.json'))) { throw "mod marketplace not declared: $($mk | ConvertTo-Json -Compress)" }
 
           $u = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\claude-io-meter'
           if ($u.DisplayName -ne 'Claude I/O Meter') { throw 'Apps entry missing' }
@@ -246,6 +276,7 @@ jobs:
           $s = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-ci\settings.json') -Raw | ConvertFrom-Json
           if ($s.PSObject.Properties['statusLine']) { throw 'status line left behind' }
           if ($s.PSObject.Properties['env']) { throw 'env left behind' }
+          if ($s.PSObject.Properties['enabledPlugins'] -or $s.PSObject.Properties['extraKnownMarketplaces']) { throw 'mod settings left behind' }
           try { Invoke-RestMethod http://127.0.0.1:8787/healthz -TimeoutSec 3; throw 'server still running' } catch { 'server stopped' }
           $tray = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*claude-io-meter*tray.ps1*' }
           if ($tray) { throw 'tray icon still running' }
