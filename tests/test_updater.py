@@ -413,7 +413,9 @@ class FollowServerTest(unittest.TestCase):
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            with tempfile.TemporaryDirectory() as tmp:
+            # the status line starts `connect.py refresh` in the background, which can still
+            # hold its file open on Windows when the folder is removed
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 app = Path(tmp) / "app"
                 app.mkdir()
                 shutil.copy(ROOT / "app" / "statusline.py", app / "statusline.py")
