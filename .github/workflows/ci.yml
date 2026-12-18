@@ -305,7 +305,7 @@ jobs:
           function Start-Fake($version, $how) {
             $a = @("`"$PWD\tools\fake_release.py`"", '--port', '8899', '--version', $version) + @($how | Where-Object { $_ })
             $p = Start-Process -FilePath $py -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput $fakeLog
-            for ($i = 0; $i -lt 30; $i++) { Start-Sleep 1; try { $null = Invoke-RestMethod http://127.0.0.1:8899/api/repos/x/releases/latest; return $p } catch { } }
+            for ($i = 0; $i -lt 30; $i++) { Start-Sleep 1; try { $null = Invoke-RestMethod http://127.0.0.1:8899/api/repos/gubapi/claude-io-meter/releases/latest; return $p } catch { } }
             throw "fake release $version did not start"
           }
           $fake = Start-Fake '9.9.8' '--tamper'
