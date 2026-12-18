@@ -240,7 +240,9 @@ jobs:
           $n = Api POST /api/admin/alerts/test @{}
           if ($n.ok) { "test notification sent via $($n.method)" } else { Write-Host "::notice title=notification::test notification did not show on the runner: $($n.error)" }
           $null = Api POST /api/admin/settings @{ statusline = @{ compact = $true } }
-          $reply = Invoke-RestMethod http://127.0.0.1:8787/ingest/statusline -Method Post -ContentType 'application/json' -Headers $AuthHeaders -Body '{"session_id":"ci-2"}'
+          # the status line sends with the profile's sending key (the admin key can't send)
+          $ciKey = (Get-Content (Join-Path $root 'data\clients\ci.json') -Raw | ConvertFrom-Json).token
+          $reply = Invoke-RestMethod http://127.0.0.1:8787/ingest/statusline -Method Post -ContentType 'application/json' -Headers @{ Authorization = "Bearer $ciKey" } -Body '{"session_id":"ci-2"}'
           if (-not $reply.prefs.compact) { throw 'status line reply is missing the preferences' }
 
           # backups
