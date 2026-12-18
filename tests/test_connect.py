@@ -251,6 +251,106 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(server.refresh_profiles(self.data, "0.6.1"), [])
         self.assertNotIn("enabledPlugins", self.settings(".claude-old"))
 
+    def test_opt_out_after_wire(self):
+        d = self.home / ".claude"
+        d.mkdir()
+        original = {"env": {
+            "KEEP": "yes",
+            "OTEL_LOGS_EXPORT_INTERVAL": "1000",
+        }}
+        connect.write_json(d / "settings.json", original)
+        self.wire(config_dir=d)
+        result = self.wire(config_dir=d, telemetry=False)
+        after = self.settings()
+        connect.unwire(config_dir=d, data_dir=self.data)
+        self.assertFalse(result["telemetry"])
+        self.assertIn("statusLine", after)
+        with self.subTest(step="opt_out"):
+            self.assertEqual(after["env"], original["env"])
+        with self.subTest(step="disconnect"):
+            self.assertEqual(self.settings(), original)
+
+    def test_opt_out_keeps_hand_edits(self):
+        d = self.home / ".claude"
+        d.mkdir()
+        connect.write_json(d / "settings.json", {"env": {"KEEP": "yes"}})
+        self.wire(config_dir=d)
+        s = self.settings()
+        s["env"]["OTEL_LOGS_EXPORT_INTERVAL"] = "2500"  # changed by hand after install
+        connect.write_json(d / "settings.json", s)
+        self.wire(config_dir=d, telemetry=False)
+        self.assertEqual(self.settings()["env"], {"KEEP": "yes", "OTEL_LOGS_EXPORT_INTERVAL": "2500"})
+        connect.unwire(config_dir=d, data_dir=self.data)
+        self.assertEqual(self.settings()["env"], {"KEEP": "yes", "OTEL_LOGS_EXPORT_INTERVAL": "2500"})
+
+    def test_opt_out_on_a_profile_without_env(self):
+        d = self.home / ".claude"
+        self.wire(config_dir=d)
+        self.wire(config_dir=d, telemetry=False)
+        self.assertNotIn("env", self.settings())
+        self.assertIn("statusLine", self.settings())
+        connect.unwire(config_dir=d, data_dir=self.data)
+        self.assertEqual(self.settings(), {})
+
+    def test_opt_out_twice_then_back_on(self):
+        d = self.home / ".claude"
+        d.mkdir()
+        original = {"env": {"OTEL_LOGS_EXPORT_INTERVAL": "1000"}, "model": "opus"}
+        connect.write_json(d / "settings.json", original)
+        self.wire(config_dir=d)
+        self.wire(config_dir=d, telemetry=False)
+        once = self.settings()
+        self.wire(config_dir=d, telemetry=False)
+        self.assertEqual(self.settings(), once)
+        res = self.wire(config_dir=d)  # back on
+        self.assertTrue(res["telemetry"])
+        self.assertEqual(self.settings()["env"]["OTEL_LOGS_EXPORT_INTERVAL"], "5000")
+        connect.unwire(config_dir=d, data_dir=self.data)
+        self.assertEqual(self.settings(), original)
+
+    def test_opt_out_after_a_port_move(self):
+        d = self.home / ".claude"
+        d.mkdir()
+        original = {"env": {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": ""}}  # empty, not absent
+        connect.write_json(d / "settings.json", original)
+        self.wire(config_dir=d)
+        connect.move("http://127.0.0.1:8787", "http://127.0.0.1:8797", self.data)
+        self.assertEqual(self.settings()["env"]["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"],
+                         "http://127.0.0.1:8797/v1/logs")
+        connect.wire("http://127.0.0.1:8797", "tok", data_dir=self.data, python="/usr/bin/python3",
+                     config_dir=d, telemetry=False)
+        self.assertEqual(self.settings()["env"], {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": ""})
+        connect.unwire(config_dir=d, data_dir=self.data)
+        self.assertEqual(self.settings(), original)
+
+    def test_a_value_equal_to_ours_survives_disconnect(self):
+        d = self.home / ".claude"
+        d.mkdir()
+        original = {"env": {"OTEL_LOGS_EXPORTER": "otlp", "CLAUDE_CODE_ENABLE_TELEMETRY": "1"}}
+        connect.write_json(d / "settings.json", original)
+        self.wire(config_dir=d)
+        connect.unwire(config_dir=d, data_dir=self.data)
+        self.assertEqual(self.settings(), original)
+
+    def test_failed_settings_write_keeps_the_old_record(self):
+        d = self.home / ".claude"
+        self.wire(config_dir=d)
+        before = connect.load_profiles(self.data)
+        real = connect.write_json
+
+        def failing(path, obj):
+            if Path(path).name == "settings.json":
+                raise PermissionError(13, "Permission denied")
+            return real(path, obj)
+        with mock.patch.object(connect, "write_json", failing):
+            with self.assertRaises(connect.ConnectError) as cm:
+                self.wire(config_dir=d, telemetry=False)
+        self.assertNotIn("Bearer", str(cm.exception))
+        self.assertEqual(connect.load_profiles(self.data), before)
+        self.assertIn("OTEL_LOGS_EXPORTER", self.settings()["env"])  # untouched
+        self.wire(config_dir=d, telemetry=False)  # and it works on the next try
+        self.assertNotIn("env", self.settings())
+
     def test_bad_inputs(self):
         with self.assertRaises(connect.ConnectError):
             self.wire(account="no spaces please")

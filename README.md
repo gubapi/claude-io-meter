@@ -141,7 +141,7 @@ Or invoke the script as a script block to use normal parameters:
 | `-Port` | `IOMETER_PORT` | `8787` | local port |
 | `-Ref` | `IOMETER_REF` | latest release | a specific tag or branch to install |
 | `-AutoUpdate` | `IOMETER_AUTO_UPDATE` | `weekly` | `release` (hourly check), `weekly` or `off` |
-| `-NoTelemetryConfig` | `IOMETER_NO_TELEMETRY=1` | off | status line only |
+| `-NoTelemetryConfig` | `IOMETER_NO_TELEMETRY=1` | off | no per-request token counts: the status line and the mod still report limits. On a profile that was already connected, it takes the meter's telemetry settings back out and restores what was there before |
 | `-SkipClaudeConfig` | `IOMETER_SKIP_CLAUDE=1` | off | don't touch Claude Code settings at all |
 | `-NoLauncher` | `IOMETER_NO_LAUNCHER=1` | off | don't create a `claude-<account>` command |
 | `-NoMod` | `IOMETER_NO_MOD=1` | off | don't turn on the [mod](#limits-from-the-desktop-app-and-vs-code) for the desktop app and VS Code |

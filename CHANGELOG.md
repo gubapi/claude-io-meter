@@ -3,6 +3,19 @@
 Installs update to the newest release listed here (see [Automatic updates](README.md#automatic-updates)).
 Each section becomes that release's notes on GitHub.
 
+## Unreleased
+
+**Fixes**
+- Reconnecting a profile with `--no-telemetry` (or the installer's `-NoTelemetryConfig`)
+  said telemetry was off but left the meter's settings in place, even after
+  disconnecting. It now takes back the entries the meter wrote and restores the values
+  that were there before, including empty ones. Entries changed by hand since are left
+  as they are.
+- Disconnecting no longer deletes a telemetry variable the user had already set to the
+  same value the meter uses.
+- A profile whose `settings.json` can't be written now reports an error and keeps its
+  earlier record, so the next attempt cleans up correctly.
+
 ## v0.6.1 — 2026-12-17
 
 **Fixes**

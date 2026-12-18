@@ -357,6 +357,27 @@ def disable_mod(settings: dict, mod: dict) -> bool:
 # ---------------------------------------------------------------------------
 # wire / unwire
 # ---------------------------------------------------------------------------
+def undo_env(env: dict, env_set: dict, env_previous: dict, keys=None) -> bool:
+    """
+    Take back the env entries this tool wrote (env_set: key -> value it wrote last).
+    Only an entry still holding that value is touched: it gets its original value back
+    (env_previous, which can be an empty string) or goes away if it was new. An entry
+    someone changed or removed since is theirs now and stays as it is.
+    Returns True if anything changed.
+    """
+    changed = False
+    for k, v in list((env_set or {}).items()):
+        if keys is not None and k not in keys:
+            continue
+        if k in env and env[k] == v:
+            if k in (env_previous or {}):
+                env[k] = env_previous[k]
+            else:
+                del env[k]
+            changed = True
+    return changed
+
+
 def wire(server: str, token: str, account: str | None = None, config_dir=None,
          data_dir=None, python: str | None = None, statusline=None,
          telemetry: bool = True, launcher: bool | None = None, mod: bool = True) -> dict:
@@ -422,8 +443,13 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
         env = {}
         settings["env"] = env
     telemetry_on = False
-    if telemetry:
-        prev_set = (prev or {}).get("envSet") or {}
+    prev_set = (prev or {}).get("envSet") or {}
+    prev_previous = (prev or {}).get("envPrevious") or {}
+    if not telemetry:
+        # turned off: take back what an earlier wire wrote, keep everything else
+        undo_env(env, prev_set, prev_previous)
+        record["envPrevious"] = {}
+    else:
         conflict = []
         for k in OTEL_CONFLICT_KEYS:
             v = env.get(k)
@@ -436,6 +462,11 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
             warnings.append("this profile already exports telemetry elsewhere ("
                             + ", ".join(conflict) + "); left it alone, so only the "
                             "status line feeds the meter")
+            # keep track of our entries that are still in place, so disconnecting
+            # can still take them back
+            for k, v in prev_set.items():
+                if env.get(k) == v:
+                    record["envSet"][k] = v
         else:
             want = {
                 "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
@@ -447,10 +478,15 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
             }
             if not token:
                 del want["OTEL_EXPORTER_OTLP_LOGS_HEADERS"]
+            # an entry an earlier wire wrote that this one doesn't (the key went away)
+            undo_env(env, prev_set, prev_previous, keys=set(prev_set) - set(want))
+            for k in set(prev_set) - set(want):
+                record["envPrevious"].pop(k, None)
             for k, v in want.items():
                 old = env.get(k)
-                if old is not None and old != v and prev_set.get(k) != old \
-                        and k not in record["envPrevious"]:
+                # remember the user's own value, even one equal to ours, so that
+                # disconnecting puts it back instead of deleting it
+                if old is not None and prev_set.get(k) != old and k not in record["envPrevious"]:
                     record["envPrevious"][k] = old
                 env[k] = v
                 record["envSet"][k] = v
@@ -472,7 +508,10 @@ def wire(server: str, token: str, account: str | None = None, config_dir=None,
         if prev and prev.get("mod"):
             disable_mod(settings, prev["mod"])
 
-    write_json(settings_path, settings)
+    try:
+        write_json(settings_path, settings)
+    except OSError as e:  # the earlier record stays as it was
+        raise ConnectError(f"couldn't write {settings_path}: {e.strerror or e}")
     if mod_state:
         mod_state = install_mod(config_dir, record)
 
@@ -534,16 +573,11 @@ def unwire_record(rec: dict, data_dir: Path) -> list:
                 changed = True
             env = settings.get("env")
             if isinstance(env, dict):
-                prev = rec.get("envPrevious") or {}
-                for k, v in (rec.get("envSet") or {}).items():
-                    if env.get(k) == v:
-                        if k in prev:
-                            env[k] = prev[k]
-                        else:
-                            env.pop(k)
-                        changed = True
+                if undo_env(env, rec.get("envSet") or {}, rec.get("envPrevious") or {}):
+                    changed = True
                 if not env and not rec.get("hadEnv"):
                     settings.pop("env", None)
+                    changed = True
             if changed:
                 write_json(path, settings)
                 notes.append(f"cleaned {path}")
