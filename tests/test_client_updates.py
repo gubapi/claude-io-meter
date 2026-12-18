@@ -259,7 +259,11 @@ class StatusLineAnnounceTest(unittest.TestCase):
         sl = (self.app / "statusline.py").read_bytes()
         self.run_line()
         lines = self.wait_calls(1)
-        self.assertEqual(lines, [f"--data-dir {self.data} self-update --version 9.9.9"])
+        self.assertEqual(len(lines), 1)
+        tail = " self-update --version 9.9.9"
+        self.assertTrue(lines[0].startswith("--data-dir ") and lines[0].endswith(tail), lines)
+        # Windows may name the same folder by its short (8.3) path
+        self.assertEqual(Path(lines[0][len("--data-dir "):-len(tail)]).resolve(), self.data.resolve())
         self.assertEqual(self.gets, [])
         self.assertEqual((self.app / "statusline.py").read_bytes(), sl)
         self.assertEqual((self.app / "VERSION").read_text().strip(), "0.3.0")
