@@ -114,7 +114,8 @@ jobs:
               return (Invoke-WebRequest @req).StatusCode
             } catch { return [int]$_.Exception.Response.StatusCode }
           }
-          $snap = '{"session_id":"ci-keys","rate_limits":{"five_hour":{"used_percentage":3,"resets_at":4102444800}}}'
+          $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600
+          $snap = '{"session_id":"ci-keys","rate_limits":{"five_hour":{"used_percentage":3,"resets_at":' + $reset + '}}}'
           foreach ($name in 'default', 'ci') {
             $key = (Get-Content (Join-Path $root "data\clients\$name.json") -Raw | ConvertFrom-Json).token
             if (-not $key -or $key -eq $admin) { throw "profile '$name' sends with the admin key" }

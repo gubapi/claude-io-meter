@@ -106,8 +106,8 @@ function New-MeterBitmap($pct, [bool]$alert) {
 
 function Format-Until($ts) {
     if (-not $ts) { return '' }
-    $secs = [int]($ts - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-    if ($secs -le 0) { return '' }
+    $secs = [double]$ts - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()   # [int] overflows on far-off times
+    if ($secs -le 0 -or $secs -gt 400 * 86400) { return '' }
     $d = [Math]::Floor($secs / 86400); $h = [Math]::Floor(($secs % 86400) / 3600); $m = [Math]::Floor(($secs % 3600) / 60)
     if ($d -gt 0) { return "${d}d ${h}h" }
     if ($h -gt 0) { return "${h}h ${m}m" }
