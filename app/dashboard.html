@@ -331,6 +331,7 @@
   async function api(path) {
     const r = await fetch(path, { headers, cache: "no-store" });
     if (r.status === 401) throw new Error("Unauthorized: open this page as /#token=YOUR_TOKEN");
+    if (r.status === 403) throw new Error((await r.json().catch(() => ({}))).error || "This key can't open the dashboard");
     if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
     return r.json();
   }
@@ -816,9 +817,10 @@
       <div class="sect"><h4>Accounts</h4>
         ${info.accounts.length ? info.accounts.map(a => `
           <div class="m-row"><div class="name">${esc(a.account)}${here.has(a.account) ? `<span class="badge">this computer</span>` : ""}
-              <small>${a.has_key ? `key ${esc(a.hint)}` : "no key of its own yet"} · ${a.last_seen ? "seen " + ago(a.last_seen) : "no data yet"}</small></div>
+              <small>${a.has_key ? `sending key ${esc(a.hint)}` : "no key of its own yet"}${a.view_link ? " · view link on" : ""} · ${a.last_seen ? "seen " + ago(a.last_seen) : "no data yet"}</small></div>
             <div class="row-actions">${a.has_key ? `
               <button class="btn small" data-link="${esc(a.account)}">Set up another computer</button>
+              <button class="btn small" data-view="${esc(a.account)}">View link</button>
               <button class="btn small danger" data-del="${esc(a.account)}">Remove</button>` : `
               <button class="btn small" data-claim="${esc(a.account)}">Give it a key</button>`}</div></div>`).join("")
           : `<div class="muted">No accounts yet. Until you add one, data is filed under the identity Claude Code reports, or "default".</div>`}
@@ -868,6 +870,11 @@
       try { showResult(await send("POST", `/api/admin/accounts/${encodeURIComponent(b.dataset.link)}/link`, {}), false); }
       catch (err) { b.disabled = false; alert(err.message); }
     }));
+    $("mBody").querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { showViewLink(await send("POST", `/api/admin/accounts/${encodeURIComponent(b.dataset.view)}/view-link`, {})); }
+      catch (err) { b.disabled = false; alert(err.message); }
+    }));
     $("mBody").querySelectorAll("[data-del]").forEach(b => b.addEventListener("click", async () => {
       const a = b.dataset.del;
       if (!confirm(`Remove "${a}"?\n\nIts key stops working right away. Its history stays on the dashboard.`)) return;
@@ -882,6 +889,26 @@
             showAccounts(`${f.dataset.alias} is now "${n}".`); }
       catch (err) { alert(err.message); }
     }));
+  }
+
+  function showViewLink(res) {
+    const a = res.account;
+    $("mTitle").textContent = `View link for "${a}"`;
+    $("mBody").innerHTML = `
+      <p style="margin:0 0 8px">Whoever opens this link sees <b>${esc(a)}</b>'s usage only. It can't change anything,
+        see other accounts or send data. Treat it like a password.</p>
+      <div id="vlBox"></div>
+      <div style="margin-top:16px;display:flex;gap:8px;justify-content:space-between">
+        <button class="btn small danger" id="vlOff">Turn off this link</button>
+        <span><button class="btn" id="vlBack">Back to accounts</button> <button class="btn primary" id="vlDone">Done</button></span></div>`;
+    cmdBlock($("vlBox"), res.url);
+    $("vlOff").addEventListener("click", async () => {
+      if (!confirm(`Turn off the view link for "${a}"?\n\nAnyone using it loses access right away. You can make a new one later.`)) return;
+      try { await send("POST", `/api/admin/accounts/${encodeURIComponent(a)}/view-link`, { off: true }); showAccounts(`The view link for ${a} is off.`); }
+      catch (err) { alert(err.message); }
+    });
+    $("vlBack").addEventListener("click", () => showAccounts());
+    $("vlDone").addEventListener("click", modal.close);
   }
 
   function showResult(res, isNew) {
@@ -905,7 +932,7 @@
         <details><summary>Set it up by hand instead</summary>
           <p class="muted">Add this to the profile's <code>settings.json</code> under <code>"env"</code>:</p>
           <div id="manEnv"></div>
-          <p class="muted">Status line: point it at <code>statusline.py --account ${esc(a)}</code> with <code>IOMETER_URL</code> and <code>IOMETER_TOKEN</code> set. The account key:</p>
+          <p class="muted">Status line: point it at <code>statusline.py --account ${esc(a)}</code> with <code>IOMETER_URL</code> and <code>IOMETER_TOKEN</code> set. The account's sending key (it can send data, not open the dashboard):</p>
           <div id="manTok"></div>
         </details>
       </div>

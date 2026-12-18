@@ -129,7 +129,8 @@ class AdminTest(unittest.TestCase):
 
     def test_alias_names_an_identity_and_moves_history(self):
         self.add("personal")
-        self.call("POST", "/v1/logs", event("r9", "s9", email="Me@Corp.example"))
+        col = self.srv.auth.create_collector()  # a profile with no account name sends with this
+        self.call("POST", "/v1/logs", event("r9", "s9", email="Me@Corp.example"), token=col)
         _, admin = self.call("GET", "/api/admin/accounts")
         self.assertIn("Me@Corp.example", [u["identity"] for u in admin["unlinked"]])
         status, _ = self.call("POST", "/api/admin/aliases", {"identity": "Me@Corp.example", "name": "work"})
@@ -137,7 +138,7 @@ class AdminTest(unittest.TestCase):
         _, d = self.call("GET", "/api/summary?account=work")
         self.assertEqual(d["totals"]["requests"], 1)
         # new data with that identity lands on the name too
-        self.call("POST", "/v1/logs", event("r10", "s10", email="me@corp.example"))
+        self.call("POST", "/v1/logs", event("r10", "s10", email="me@corp.example"), token=col)
         _, d = self.call("GET", "/api/summary?account=work")
         self.assertEqual(d["totals"]["requests"], 2)
 

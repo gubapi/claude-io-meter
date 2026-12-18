@@ -637,6 +637,44 @@ def refresh(data_dir=None) -> dict:
     return {"ok": True, "updated": updated, "notes": notes}
 
 
+def rekey(data_dir=None, new_key=None) -> dict:
+    """
+    Swap the key profiles send with: new_key(old_key, account) returns the key to use
+    instead, or None to leave that profile alone. Updates the client config the status
+    line and the mod read, and the telemetry header when it's still the one we wrote.
+    Settings the user changed by hand stay as they are.
+    """
+    data_dir = expand(data_dir) if data_dir else default_data_dir()
+    profiles = load_profiles(data_dir)
+    changed, notes = [], []
+    for rec in profiles:
+        client = Path(rec.get("client") or "")
+        try:
+            cfg = read_json(client, None) if client.is_file() else None
+            old = cfg.get("token") if isinstance(cfg, dict) else None
+            new = new_key(old, rec.get("account")) if old else None
+            if not new or new == old:
+                continue
+            path = Path(rec.get("settingsPath") or "")
+            settings = read_json(path, None) if path.is_file() else None
+            env = settings.get("env") if isinstance(settings, dict) else None
+            header = "OTEL_EXPORTER_OTLP_LOGS_HEADERS"
+            ours = f"Authorization=Bearer {old}"
+            if isinstance(env, dict) and env.get(header) == ours \
+                    and (rec.get("envSet") or {}).get(header) == ours:
+                env[header] = f"Authorization=Bearer {new}"
+                write_json(path, settings)
+                rec["envSet"][header] = env[header]
+            cfg["token"] = new
+            write_json(client, cfg)
+            changed.append(rec.get("claudeDir"))
+        except Exception as e:  # one broken profile doesn't stop the others
+            notes.append(f"{rec.get('claudeDir')}: {getattr(e, 'strerror', None) or type(e).__name__}")
+    if changed:
+        save_profiles(data_dir, profiles)
+    return {"ok": True, "changed": changed, "notes": notes}
+
+
 def move(old: str, new: str, data_dir=None) -> dict:
     """Point every profile that used `old` server URL at `new`."""
     old, new = old.rstrip("/"), new.rstrip("/")

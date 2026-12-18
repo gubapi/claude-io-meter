@@ -5,6 +5,22 @@ Each section becomes that release's notes on GitHub.
 
 ## Unreleased
 
+**Security**
+- Keys now have roles. Profiles send with a **sending key** that can't open the
+  dashboard; a **view link** reads one account, nothing else; the **admin key** manages
+  and reads everything but no longer sends. Before, a profile set up without an account
+  name sent with the admin key, so anyone who could read that profile's `settings.json`
+  could open the dashboard, change settings and download backups. The installer now
+  gives every profile a sending key. Using a key outside its role gets a 403.
+- At start, the server moves profiles on its own computer that still send with the admin
+  key to a sending key (checked before it's handed out; hand-edited settings stay).
+  Keys from v0.6.1 keep working during a transition: an old admin key can still send and
+  the dashboard warns while it does, and old account keys still send and read their own
+  account. A later release will stop taking data sent with the admin key.
+- A sending key without an account can no longer write into, or get the limit forecast
+  of, an account that has a key of its own.
+- Accounts → *View link* makes a read-only link for one account; it can be turned off.
+
 **Fixes**
 - Reconnecting a profile with `--no-telemetry` (or the installer's `-NoTelemetryConfig`)
   said telemetry was off but left the meter's settings in place, even after

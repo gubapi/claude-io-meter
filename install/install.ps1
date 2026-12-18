@@ -239,24 +239,35 @@ function Install-ClaudeIoMeter {
         if ($null -eq $accounts) { $accounts = [pscustomobject]@{} }
         if ($null -eq (Get-Prop $accounts 'tokens'))  { $accounts | Add-Member -NotePropertyName tokens  -NotePropertyValue ([pscustomobject]@{}) }
         if ($null -eq (Get-Prop $accounts 'aliases')) { $accounts | Add-Member -NotePropertyName aliases -NotePropertyValue ([pscustomobject]@{}) }
+        # keys have roles: the dashboard key (admin) manages and reads; a profile sends
+        # with a collector key that can do nothing else (see Auth in server.py)
         $acctToken = $null
+        $collectorToken = $null
         foreach ($p in $accounts.tokens.PSObject.Properties) {
-            if ((Get-Prop $p.Value 'admin') -eq $true -and -not $adminToken) { $adminToken = $p.Name }
-            if ($Account -and (Get-Prop $p.Value 'account') -eq $Account -and -not $acctToken) { $acctToken = $p.Name }
+            $role = Get-Prop $p.Value 'role'
+            $isAdmin = ($role -eq 'admin') -or (-not $role -and (Get-Prop $p.Value 'admin') -eq $true)
+            if ($isAdmin -and -not $adminToken) { $adminToken = $p.Name }
+            if ($Account -and $role -ne 'reader' -and (Get-Prop $p.Value 'account') -eq $Account -and -not $acctToken) { $acctToken = $p.Name }
+            if (-not $Account -and $role -eq 'collector' -and -not (Get-Prop $p.Value 'account') -and (Get-Prop $p.Value 'note') -eq 'default profile' -and -not $collectorToken) { $collectorToken = $p.Name }
         }
         $now = (Get-Date).ToString('s')
         if (-not $adminToken) {
             $adminToken = New-Token
-            $accounts.tokens | Add-Member -NotePropertyName $adminToken -NotePropertyValue ([pscustomobject]@{ admin = $true; note = 'dashboard'; created = $now })
+            $accounts.tokens | Add-Member -NotePropertyName $adminToken -NotePropertyValue ([pscustomobject]@{ admin = $true; role = 'admin'; note = 'dashboard'; created = $now })
             Info "created the dashboard key"
         }
         if ($Account -and -not $acctToken) {
             $acctToken = New-Token
-            $accounts.tokens | Add-Member -NotePropertyName $acctToken -NotePropertyValue ([pscustomobject]@{ account = $Account; created = $now })
+            $accounts.tokens | Add-Member -NotePropertyName $acctToken -NotePropertyValue ([pscustomobject]@{ account = $Account; role = 'collector'; created = $now })
             Info "created a key for account '$Account'"
         }
+        if (-not $Account -and -not $collectorToken) {
+            $collectorToken = New-Token
+            $accounts.tokens | Add-Member -NotePropertyName $collectorToken -NotePropertyValue ([pscustomobject]@{ role = 'collector'; note = 'default profile'; created = $now })
+            Info "created a sending key for this profile"
+        }
         Write-Utf8NoBom $accountsPath ($accounts | ConvertTo-Json -Depth 10)
-        $clientToken = $(if ($acctToken) { $acctToken } else { $adminToken })
+        $clientToken = $(if ($acctToken) { $acctToken } else { $collectorToken })
         $clientUrl = "http://127.0.0.1:$Port"
 
         # automatic updates: weekly unless told otherwise; an explicit -AutoUpdate always wins

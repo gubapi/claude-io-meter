@@ -96,6 +96,39 @@ jobs:
           "status line: $line"
           if ($line -notlike '*Opus*') { throw "status line did not render: $line" }
 
+      - name: Profile without an account name gets a send-only key
+        shell: powershell
+        run: |
+          trap { Write-Host "::error title=keys::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $plainDir = Join-Path $env:RUNNER_TEMP 'claude-plain'
+          & .\install\install.ps1 -SourceDir $PWD -ClaudeConfigDir $plainDir -AutoUpdate off
+          if ($global:IoMeterInstallFailed) { throw "installer: $global:IoMeterInstallError" }
+          $acc = Get-Content (Join-Path $root 'data\accounts.json') -Raw | ConvertFrom-Json
+          $admin = ($acc.tokens.PSObject.Properties | Where-Object { $_.Value.role -eq 'admin' } | Select-Object -First 1).Name
+          if (-not $admin) { throw 'no admin key with a role' }
+          function Status($method, $path, $key, $body) {
+            try {
+              $req = @{ Uri = "http://127.0.0.1:8787$path"; Method = $method; Headers = @{ Authorization = "Bearer $key" }; UseBasicParsing = $true }
+              if ($null -ne $body) { $req.Body = $body; $req.ContentType = 'application/json' }
+              return (Invoke-WebRequest @req).StatusCode
+            } catch { return [int]$_.Exception.Response.StatusCode }
+          }
+          $snap = '{"session_id":"ci-keys","rate_limits":{"five_hour":{"used_percentage":3,"resets_at":4102444800}}}'
+          foreach ($name in 'default', 'ci') {
+            $key = (Get-Content (Join-Path $root "data\clients\$name.json") -Raw | ConvertFrom-Json).token
+            if (-not $key -or $key -eq $admin) { throw "profile '$name' sends with the admin key" }
+            $role = $acc.tokens.$key.role
+            if ($role -ne 'collector') { throw "profile '$name' key has role '$role'" }
+            if ((Status POST /ingest/statusline $key $snap) -ne 200) { throw "profile '$name' key can't send" }
+            if ((Status GET /api/summary $key) -ne 403) { throw "profile '$name' key can read the dashboard" }
+          }
+          if ((Status POST /ingest/statusline $admin $snap) -ne 403) { throw 'the admin key can still send' }
+          if ((Status GET /api/summary $admin) -ne 200) { throw 'the admin key cannot read' }
+          $s = Get-Content (Join-Path $plainDir 'settings.json') -Raw | ConvertFrom-Json
+          if ($s.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS -like "*$admin*") { throw 'telemetry header carries the admin key' }
+          'profiles send with send-only keys'
+
       - name: Upgrade in place (what the updater runs)
         shell: powershell
         run: |
@@ -116,6 +149,27 @@ jobs:
           Set-Content -Path $oldPy -Value ($old -replace '(?m)^\s+', '') -Encoding ASCII
           & (Join-Path $root 'python\python.exe') $oldPy $settingsPath (Join-Path $root 'data\profiles.json')
           if ($LASTEXITCODE -ne 0) { throw 'could not prepare the v0.5-style profile' }
+          # and make the plain profile send with the dashboard key, as v0.6.1 set it up
+          $acc = Get-Content (Join-Path $root 'data\accounts.json') -Raw | ConvertFrom-Json
+          $legacy = 'ci-legacy-admin-key-0000000000000000'
+          $acc.tokens | Add-Member -NotePropertyName $legacy -NotePropertyValue ([pscustomobject]@{ admin = $true; note = 'dashboard' })
+          [IO.File]::WriteAllText((Join-Path $root 'data\accounts.json'), ($acc | ConvertTo-Json -Depth 10))
+          $asOld = @'
+          import json, sys, pathlib
+          key = sys.argv[3]; hdr = "Authorization=Bearer " + key
+          c = pathlib.Path(sys.argv[1]); d = json.loads(c.read_text(encoding="utf-8")); d["token"] = key
+          c.write_text(json.dumps(d), encoding="utf-8")
+          s = pathlib.Path(sys.argv[2]); d = json.loads(s.read_text(encoding="utf-8"))
+          d["env"]["OTEL_EXPORTER_OTLP_LOGS_HEADERS"] = hdr; s.write_text(json.dumps(d), encoding="utf-8")
+          p = pathlib.Path(sys.argv[4]); recs = json.loads(p.read_text(encoding="utf-8"))
+          for r in recs:
+              if not r.get("account"): r["envSet"]["OTEL_EXPORTER_OTLP_LOGS_HEADERS"] = hdr
+          p.write_text(json.dumps(recs), encoding="utf-8")
+          '@
+          $asOldPy = Join-Path $env:RUNNER_TEMP 'as-v061.py'
+          Set-Content -Path $asOldPy -Value ($asOld -replace '(?m)^\s{10}', '') -Encoding ASCII
+          & (Join-Path $root 'python\python.exe') $asOldPy (Join-Path $root 'data\clients\default.json') (Join-Path $env:RUNNER_TEMP 'claude-plain\settings.json') $legacy (Join-Path $root 'data\profiles.json')
+          if ($LASTEXITCODE -ne 0) { throw 'could not prepare the v0.6.1-style profile' }
           Remove-Item (Join-Path $root 'data\profiles-refreshed') -ErrorAction SilentlyContinue
           $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
           & .\install\install.ps1 -SourceDir $PWD -Update
@@ -132,6 +186,16 @@ jobs:
           }
           if ($s.enabledPlugins.'io-meter@claude-io-meter' -ne $true) { throw 'the update did not turn the mod on for an older profile' }
           'the update turned the mod on'
+          # ...and moves the plain profile off the dashboard key
+          $clientPath = Join-Path $root 'data\clients\default.json'
+          for ($i = 0; $i -lt 30 -and (Get-Content $clientPath -Raw | ConvertFrom-Json).token -eq $legacy; $i++) { Start-Sleep 1 }
+          $key = (Get-Content $clientPath -Raw | ConvertFrom-Json).token
+          if ($key -eq $legacy) { throw 'the plain profile still sends with the dashboard key' }
+          $p = Get-Content (Join-Path $env:RUNNER_TEMP 'claude-plain\settings.json') -Raw | ConvertFrom-Json
+          if ($p.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS -ne "Authorization=Bearer $key") { throw 'the telemetry header was not moved to the new key' }
+          $acc = Get-Content (Join-Path $root 'data\accounts.json') -Raw | ConvertFrom-Json
+          if ($acc.tokens.$key.role -ne 'collector') { throw 'the replacement key is not send-only' }
+          'the plain profile now sends with a send-only key'
 
       - name: Tray, settings, backups, port change and rollback
         shell: powershell

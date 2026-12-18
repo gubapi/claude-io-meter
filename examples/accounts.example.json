@@ -1,8 +1,10 @@
 {
   "tokens": {
-    "CHANGE-ME-admin-token":    { "admin": true, "note": "dashboard: sees every account" },
-    "CHANGE-ME-personal-token": { "account": "personal" },
-    "CHANGE-ME-work-token":     { "account": "work" }
+    "CHANGE-ME-admin-token":     { "admin": true, "role": "admin", "note": "dashboard: sees every account, can't send" },
+    "CHANGE-ME-personal-token":  { "account": "personal", "role": "collector" },
+    "CHANGE-ME-work-token":      { "account": "work", "role": "collector" },
+    "CHANGE-ME-plain-profile":   { "role": "collector", "note": "default profile" },
+    "CHANGE-ME-work-view-link":  { "account": "work", "role": "reader" }
   },
   "aliases": {
     "me@example.com": "personal",

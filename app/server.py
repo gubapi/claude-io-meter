@@ -242,11 +242,20 @@ def new_token() -> str:
 
 class Auth:
     """
-    Tokens:
-      IOMETER_TOKEN (env)        admin: ingests anything, reads every account
-      accounts.json "tokens"     per-token {"account": "work"} or {"admin": true}
+    Keys and what each may do:
 
-    With no tokens at all the server is open (fine on 127.0.0.1).
+      role        send data          read the dashboard / CSV      manage (accounts, settings, …)
+      collector   yes, for its       no                            no
+                  account if bound
+      reader      no                 its own account only          no
+      admin       no                 every account                 yes
+
+    Keys from before roles existed keep working during a transition:
+      {"admin": true} without a role   admin that may still send (the dashboard warns)
+      {"account": "x"} without a role  sends and reads account x
+      IOMETER_TOKEN (env)              admin that may still send (Docker setups use it)
+
+    With no keys at all the server is open (fine on 127.0.0.1).
     accounts.json is re-read whenever it changes on disk, and the dashboard's
     account manager writes it through this class, so changes apply at once.
     """
@@ -262,14 +271,33 @@ class Auth:
         self._reload()
 
     # ---- file <-> memory ------------------------------------------------
+    @staticmethod
+    def _principal_of(spec: dict) -> dict:
+        role = spec.get("role")
+        account = _clean(spec.get("account"))
+        if role == "admin" or (role is None and spec.get("admin")):
+            legacy = role is None
+            return {"role": "admin", "admin": True, "account": None, "can_read": True,
+                    "can_send": legacy, "legacy": legacy}
+        if role == "collector":
+            return {"role": "collector", "admin": False, "account": account, "can_read": False,
+                    "can_send": True, "legacy": False}
+        if role == "reader" and account:
+            return {"role": "reader", "admin": False, "account": account, "can_read": True,
+                    "can_send": False, "legacy": False}
+        if role is None and account:
+            return {"role": "account", "admin": False, "account": account, "can_read": True,
+                    "can_send": True, "legacy": True}
+        return {"role": "none", "admin": False, "account": None, "can_read": False,
+                "can_send": False, "legacy": False}
+
     def _derive(self):
         tokens = {}
         if self.admin_token:
-            tokens[self.admin_token] = {"admin": True, "account": None}
+            tokens[self.admin_token] = {**self._principal_of({"admin": True}), "env": True}
         for tok, spec in (self.raw.get("tokens") or {}).items():
             spec = spec if isinstance(spec, dict) else {}
-            tokens[str(tok)] = {"admin": bool(spec.get("admin")),
-                                "account": _clean(spec.get("account"))}
+            tokens[str(tok)] = self._principal_of(spec)
         self.tokens = tokens
         self.aliases = {str(k).lower(): str(v) for k, v in (self.raw.get("aliases") or {}).items()}
 
@@ -307,11 +335,14 @@ class Auth:
     def open(self) -> bool:
         return not self.tokens
 
+    OPEN = {"role": "open", "admin": True, "account": None, "can_read": True, "can_send": True,
+            "legacy": False}
+
     def principal(self, header: str):
-        """Return {"admin": bool, "account": str|None}, or None when refused."""
+        """What the bearer key may do (see the class notes), or None when refused."""
         self._reload()
         if self.open:
-            return {"admin": True, "account": None}
+            return dict(self.OPEN)
         if not header.startswith("Bearer "):
             return None
         got = header[7:].strip().encode()
@@ -319,8 +350,8 @@ class Auth:
         for tok, p in self.tokens.items():
             if hmac.compare_digest(got, tok.encode()):
                 match = p
-        if match and (match["admin"] or match["account"]):
-            return match
+        if match and match["role"] != "none":
+            return dict(match)
         return None
 
     def alias(self, value):
@@ -335,6 +366,10 @@ class Auth:
             return principal["account"], True
         label = self.alias(ident.get("iometer.account") or ident.get("account"))
         if label:
+            if principal and principal.get("role") == "collector" and self.token_for(label):
+                # a shared sending key can't write into (or read the forecast of) an
+                # account that has a key of its own
+                raise HTTPError(403, "this key can't send data for that account")
             return label, True
         for key in ("user.email", "user.account_uuid", "user.account_id"):
             v = self.alias(ident.get(key))
@@ -344,23 +379,103 @@ class Auth:
 
     # ---- account management (dashboard) ---------------------------------
     def account_tokens(self) -> list[dict]:
+        """One row per account that has a sending key, with whether a view link exists."""
         self._reload()
-        out = []
+        rows, readers = {}, set()
         for tok, spec in (self.raw.get("tokens") or {}).items():
-            if isinstance(spec, dict) and spec.get("account"):
-                out.append({"account": spec["account"], "hint": "…" + tok[-4:],
-                            "created": spec.get("created")})
-        return sorted(out, key=lambda a: a["account"].lower())
+            if not isinstance(spec, dict) or not spec.get("account"):
+                continue
+            if spec.get("role") == "reader":
+                readers.add(spec["account"])
+                continue
+            rows.setdefault(spec["account"], {"account": spec["account"], "hint": "…" + tok[-4:],
+                                              "created": spec.get("created"),
+                                              "legacy": spec.get("role") is None})
+        for r in rows.values():
+            r["view_link"] = r["account"] in readers
+        return sorted(rows.values(), key=lambda a: a["account"].lower())
 
     def admin_count(self) -> int:
         return sum(1 for t in self.tokens.values() if t["admin"])
 
     def token_for(self, account: str):
+        """The key a profile of this account sends with (never a view-only key)."""
         self._reload()
         for tok, spec in (self.raw.get("tokens") or {}).items():
-            if isinstance(spec, dict) and spec.get("account") == account:
+            if isinstance(spec, dict) and spec.get("account") == account \
+                    and spec.get("role") in (None, "collector"):
                 return tok
         return None
+
+    def admin_tokens(self, legacy_only=False) -> list:
+        self._reload()
+        return [t for t, s in (self.raw.get("tokens") or {}).items() if isinstance(s, dict)
+                and (s.get("role") == "admin" or (s.get("role") is None and s.get("admin")))
+                and not (legacy_only and s.get("role") == "admin")]
+
+    def create_collector(self, account=None, note=None) -> str:
+        """A key that can only send data (bound to `account` when given)."""
+        with self._lock:
+            self._reload()
+            tok = new_token()
+            spec = {"role": "collector", "created": _now_iso()}
+            if account:
+                spec["account"] = account
+            if note:
+                spec["note"] = note
+            self.raw["tokens"][tok] = spec
+            self._save()
+            return tok
+
+    def reader_for(self, account: str) -> str:
+        """The view-only key for one account's dashboard, made on first use."""
+        with self._lock:
+            self._reload()
+            for tok, spec in (self.raw.get("tokens") or {}).items():
+                if isinstance(spec, dict) and spec.get("role") == "reader" \
+                        and spec.get("account") == account:
+                    return tok
+            tok = new_token()
+            self.raw["tokens"][tok] = {"role": "reader", "account": account, "created": _now_iso()}
+            self._save()
+            return tok
+
+    def drop_reader(self, account: str) -> bool:
+        """Turn off an account's view link (a new one can be made later)."""
+        with self._lock:
+            self._reload()
+            doomed = [t for t, s in (self.raw.get("tokens") or {}).items()
+                      if isinstance(s, dict) and s.get("role") == "reader"
+                      and s.get("account") == account]
+            for t in doomed:
+                del self.raw["tokens"][t]
+            if doomed:
+                self._save()
+            return bool(doomed)
+
+    def is_legacy_admin(self, token: str) -> bool:
+        self._reload()
+        spec = (self.raw.get("tokens") or {}).get(token)
+        return (isinstance(spec, dict) and spec.get("role") is None and bool(spec.get("admin"))) \
+            or bool(token and token == self.admin_token)
+
+    def collector_for_profile(self, account=None) -> str:
+        """
+        The send-only key for a profile that used to send with the dashboard key:
+        the account's own key when it has one, else a shared 'default profile' key.
+        """
+        with self._lock:
+            self._reload()
+            if account:
+                tok = self.token_for(account)
+                if tok:
+                    return tok
+                return self.create_collector(account, note="profile")
+            for tok, spec in (self.raw.get("tokens") or {}).items():
+                if isinstance(spec, dict) and spec.get("role") == "collector" \
+                        and not spec.get("account") and spec.get("note") == "default profile":
+                    return tok
+            return self.create_collector(None, note="default profile")
 
     def create_account(self, account: str) -> tuple:
         """New token bound to account. Returns (token, admin_token_if_created)."""
@@ -371,10 +486,11 @@ class Auth:
             admin = None
             if self.open:  # first token would lock the dashboard out: give it one too
                 admin = new_token()
-                self.raw["tokens"][admin] = {"admin": True, "note": "dashboard",
+                self.raw["tokens"][admin] = {"admin": True, "role": "admin", "note": "dashboard",
                                              "created": _now_iso()}
             tok = new_token()
-            self.raw["tokens"][tok] = {"account": account, "created": _now_iso()}
+            self.raw["tokens"][tok] = {"account": account, "role": "collector",
+                                       "created": _now_iso()}
             self._save()
             return tok, admin
 
@@ -1089,6 +1205,9 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             raise HTTPError(404, "not found")
         p = self._principal()
+        if not p["can_read"]:
+            raise HTTPError(403, "this key can only send data; open the dashboard with a view "
+                                 "link or the admin key")
         visible = None if p["admin"] else p["account"]
         store = self.server.store
         srv = self.server
@@ -1228,6 +1347,10 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/v1/logs", "/v1/metrics", "/ingest/statusline"):
             raise HTTPError(404, "not found")
         p = self._principal()
+        if not p["can_send"]:
+            raise HTTPError(403, "this key can't send data; use the key the profile was set up with")
+        if p["role"] == "admin" and p["legacy"]:
+            self.server.legacy_send = time.time()  # shown as a health warning until migrated
         data = self._read_json()
         auth, store = self.server.auth, self.server.store
         if path == "/v1/logs":
@@ -1302,6 +1425,19 @@ class Handler(BaseHTTPRequestHandler):
                 except HTTPError as e:
                     body["wire_error"] = e.msg
             self._json(201, body)
+            return
+
+        if len(parts) == 6 and parts[3] == "accounts" and parts[5] == "view-link":
+            name = unquote(parts[4])
+            known = auth.token_for(name) or name in self.server.store.last_seen() \
+                or name in (auth.raw.get("aliases") or {}).values()
+            if not NAME_RE.match(name) or not known:
+                raise HTTPError(404, f"no account '{name}'")
+            if data.get("off"):
+                self._json(200, {"account": name, "removed": auth.drop_reader(name)})
+                return
+            tok = auth.reader_for(name)
+            self._json(200, {"account": name, "url": f"{self._base_url()}/#token={tok}"})
             return
 
         if len(parts) == 6 and parts[3] == "accounts" and parts[5] in ("link", "wire"):
@@ -1434,6 +1570,7 @@ class Server(ThreadingHTTPServer):
                                              log=lambda m: verbose and sys.stderr.write(m + "\n"))
         # held by a restore; other admin writes wait for it (ingestion waits on the store lock)
         self.maintenance = threading.RLock()
+        self.legacy_send = None  # last time data came in with an old admin key
         self._recover_restore()  # before serving anything
 
     # ---- addresses -----------------------------------------------------------
@@ -1473,8 +1610,17 @@ class Server(ThreadingHTTPServer):
             up = self.updater.status() if self.updater and not visible else None
         except Exception:
             up = None
-        return insights.health(self.store, keyed, self.config.get("health", "quiet_days") or 3,
-                               up, visible)
+        issues = insights.health(self.store, keyed, self.config.get("health", "quiet_days") or 3,
+                                 up, visible)
+        if not visible and self.legacy_send and time.time() - self.legacy_send < 7 * 86400:
+            issues.insert(0, {
+                "key": "legacy-send", "level": "warning", "since": self.legacy_send,
+                "title": "Something still sends data with the dashboard key",
+                "text": "A Claude Code profile or another tool sends with the admin key. That still "
+                        "works for now, but a later version stops accepting it. Run the setup "
+                        "again on that computer (Accounts → Set up another computer), or give it "
+                        "an account's key."})
+        return issues
 
     def glance(self, visible=None, admin=False) -> dict:
         lim = self.store.latest_limits(visible)
@@ -1655,6 +1801,31 @@ def refresh_profiles(data_dir, version=None, log=None) -> list:
     return res.get("updated") or []
 
 
+def migrate_profile_keys(data_dir, auth, log=None) -> list:
+    """
+    Profiles on this computer that send with the dashboard key (set up before keys had
+    roles) move to a send-only key, so a key sitting in settings.json can't open the
+    dashboard. Runs at every start; does nothing once they're moved. Profiles on other
+    computers keep working with the old key, and the dashboard shows a warning.
+    """
+    log = log or (lambda m: None)
+    if connect is None or auth.open:
+        return []
+    def pick(old, account):
+        if not auth.is_legacy_admin(old):
+            return None
+        new = auth.collector_for_profile(account)
+        p = auth.principal("Bearer " + new)  # make sure it works before handing it out
+        return new if p and p["can_send"] and not p["admin"] else None
+
+    res = connect.rekey(data_dir, pick)
+    for n in res.get("notes") or []:
+        log(f"profiles: couldn't move to a send-only key: {n}")
+    if res.get("changed"):
+        log("profiles: now sending with a send-only key: " + ", ".join(map(str, res["changed"])))
+    return res.get("changed") or []
+
+
 def main():
     ap = argparse.ArgumentParser(description="Self-hosted token I/O meter for Claude Code")
     ap.add_argument("--host", default=os.environ.get("IOMETER_HOST", "127.0.0.1"))
@@ -1724,10 +1895,15 @@ def main():
     threading.Timer(2.0, srv.start_tray).start()
 
     def profiles_once():
+        log = lambda m: print(time.strftime("%Y-%m-%d %H:%M:%S"), m, flush=True)  # noqa: E731
         try:
-            refresh_profiles(srv.data_dir, log=lambda m: print(time.strftime("%Y-%m-%d %H:%M:%S"), m, flush=True))
+            refresh_profiles(srv.data_dir, log=log)
         except Exception as e:
             sys.stderr.write(f"profiles: {e!r}\n")
+        try:
+            migrate_profile_keys(srv.data_dir, srv.auth, log=log)
+        except Exception as e:
+            sys.stderr.write(f"profiles: {type(e).__name__}\n")
     threading.Thread(target=profiles_once, name="profiles", daemon=True).start()
     print(time.strftime("%Y-%m-%d %H:%M:%S"), end="  ")
     n_scoped = sum(1 for t in auth.tokens.values() if not t["admin"])

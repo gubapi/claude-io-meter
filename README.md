@@ -68,7 +68,8 @@ stores everything in a local SQLite file, and installs on Windows with one line.
   computer one click sets up the Claude Code profile and a `claude-<name>` command.
   Another computer gets a one-line command to paste.
 - **Several accounts on one server**: personal and work profiles, or teammates. Each
-  account gets its own key, and that key can only see its own data.
+  account sends with its own key, which can't open the dashboard. A view link shows
+  one account's numbers, read-only, to whoever you give it.
 - **Updates itself**: installs follow this repo's GitHub Releases, weekly or within an
   hour of a new release. Each release is tested before it replaces anything, the
   previous version stays one click away, and computers connected to your server follow
@@ -188,8 +189,13 @@ once, with no restart.
 who is signed in (an email address or account ID). These sign-ins show up under
 *Sign-ins seen in your data*. Give one a name and its history moves under that name.
 
-**Remove an account.** Its key stops working right away, and its history stays on the
-dashboard. If it was set up on this computer, you can undo that profile's settings too.
+**Share one account's numbers.** *View link* gives a link that opens the dashboard for
+that account only. It can't change anything, see other accounts or send data. *Turn
+off this link* cuts it off right away.
+
+**Remove an account.** Its keys (and its view link) stop working right away, and its
+history stays on the dashboard. If it was set up on this computer, you can undo that
+profile's settings too.
 
 <details>
 <summary><b>How data is assigned to an account</b></summary>
@@ -208,6 +214,29 @@ If a label shows up after a session already has data, that session's history mov
 under the label. Keys and names live in `accounts.json`; the server re-reads the file
 whenever it changes, so editing it by hand works too
 ([example](examples/accounts.example.json)).
+</details>
+
+<details>
+<summary><b>What each key can do</b></summary>
+
+| Key | Send data | Dashboard and CSV | Accounts, settings, backups, updates |
+|---|---|---|---|
+| **Sending key** (`"role": "collector"`), one per profile or account | yes; bound to its account when it has one | no | no |
+| **View link** (`"role": "reader"`) | no | its own account only | no |
+| **Admin key** (`"role": "admin"`), the Start menu shortcut and tray use it | no | every account | yes |
+
+The installer gives every Claude Code profile a sending key, also when you don't name
+an account. A sending key without an account can't write into an account that has a key
+of its own. Data it sends is filed by the sign-in Claude Code reports, as before.
+
+**Keys from v0.6.1 and earlier** keep working for now: an admin key without a role can
+still send, and an account key without a role still sends and reads its own account.
+When the server starts, it moves profiles on its own computer that send with the admin
+key to a sending key (the replacement is checked before it's handed out, and settings
+you changed by hand are left alone). If data still arrives with the admin key, from
+another computer or a Docker client, the dashboard says so: run the setup again on that
+computer, or add an account and use its key. A later version will stop taking data sent
+with the admin key; the changelog will say when.
 </details>
 
 <details>
@@ -432,8 +461,10 @@ docker run -d --name io-meter -p 8787:8787 -e IOMETER_TOKEN=change-me \
   -v io-meter-data:/data --restart unless-stopped claude-io-meter
 ```
 
-Open `http://<host>:8787/#token=<IOMETER_TOKEN>`. Put a TLS reverse proxy in front if
-the traffic leaves your LAN.
+Open `http://<host>:8787/#token=<IOMETER_TOKEN>`. `IOMETER_TOKEN` is an admin key from
+before keys had roles, so it can still send data for now; give your computers an
+account's sending key instead (Accounts → Add account). Put a TLS reverse proxy in front
+if the traffic leaves your LAN.
 
 ## How it works
 
@@ -515,6 +546,7 @@ hand while the server is stopped.
 | `GET /api/admin/accounts` | accounts, keys (last 4 characters), sign-ins without a name, profiles on this computer |
 | `POST /api/admin/accounts` `{name, wire_local?, config_dir?, launcher?}` | add an account; returns its key and connect commands |
 | `POST /api/admin/accounts/<name>/link` | fresh connect commands for another computer |
+| `POST /api/admin/accounts/<name>/view-link` `{off?}` | a read-only link for that account (the same one until turned off) · `{"off": true}` turns it off |
 | `POST /api/admin/aliases` `{identity, name}` | name a sign-in and move its history |
 | `DELETE /api/admin/accounts/<name>?disconnect=1` | revoke its key (and undo the profile on this computer) |
 | `GET /api/admin/updates` | installed version, latest release, mode, last result |
@@ -530,8 +562,10 @@ hand while the server is stopped.
 | `GET /dist/<file>` | `statusline.py`, `connect.py`, installer scripts, for connect mode |
 
 Once any key exists, the ingest endpoints and everything under `/api` need
-`Authorization: Bearer <key>`. `/api/admin` needs the admin key and accepts JSON from
-the same origin only. Adding the first account to an open server creates an admin key,
+`Authorization: Bearer <key>`: no key or an unknown one gets 401, a key used outside its
+role gets 403 (see *What each key can do*). The ingest endpoints take sending keys,
+`/api` takes view links and the admin key, and `/api/admin` needs the admin key and
+accepts JSON from the same origin only. Adding the first account to an open server creates an admin key,
 and the dashboard picks it up automatically. Setting up a profile on this computer
 only works for requests coming from this computer.
 
