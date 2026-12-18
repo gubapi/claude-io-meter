@@ -1075,7 +1075,11 @@
           <div class="row-actions"><button class="btn small" data-bdl="${esc(b.name)}">Download</button>
           <button class="btn small danger" data-brs="${esc(b.name)}">Restore</button></div></div>`).join("")
           : `<p class="muted">No backups on this computer yet.</p>`}
-        <p class="muted">A backup holds your history, keys and settings. Restoring replaces them, and the current state is saved as a backup first.</p></div>`;
+        <p class="muted">A backup holds your history, settings and the names you gave sign-ins, but no keys, so a
+          downloaded copy can't be used to send data or open this dashboard. Keep it private anyway: the history has project
+          and session names and sign-in emails. Restoring replaces the history and settings and keeps this computer's
+          keys and accounts. The current state is saved first: as a backup here, and complete with keys in
+          <code>data\recovery</code>, which the dashboard never hands out.</p></div>`;
     $("dSave").addEventListener("click", () => saveSettings({ data: { retention_days: +$("dRet").value,
       auto_backup: $("dAuto").checked, backups_keep: +$("dKeep").value } }));
     $("dDown").addEventListener("click", () => downloadFile("/api/admin/backup.zip", "claude-io-meter-backup.zip")
@@ -1086,20 +1090,33 @@
     });
     $("tabBody").querySelectorAll("[data-bdl]").forEach(b => b.addEventListener("click", () =>
       downloadFile(`/api/admin/backups/${encodeURIComponent(b.dataset.bdl)}`, b.dataset.bdl).catch(e => showSettings(null, e.message, true))));
-    const restored = (r) => showSettings(null, `Restored a backup from ${r.created ? new Date(r.created * 1000).toLocaleString() : "?"} (${fmt(r.requests)} requests).`);
+    const restored = async (r, again) => {
+      let msg = `Restored a backup from ${r.created ? new Date(r.created * 1000).toLocaleString() : "?"} (${fmt(r.requests)} requests). `
+        + (r.keys === "imported" ? "Its keys replaced this computer's." : "This computer's keys were kept.");
+      if (r.relink && r.relink.length) msg += ` No key here yet for: ${r.relink.join(", ")} (Accounts → add them to set those computers up again).`;
+      if (r.credentials_in_backup && again && confirm(`This backup is from an older version and also holds keys.\n\nThey were not imported: this computer's keys still work. `
+          + `Import the backup's keys instead? Every profile and link set up since then stops working until it is set up again, `
+          + `and this page and the Start menu shortcut then need the backup's admin key.`)) {
+        try { return restored(await again(), null); } catch (e) { return showSettings(null, e.message, true); }
+      }
+      showSettings(null, msg);
+    };
     $("tabBody").querySelectorAll("[data-brs]").forEach(b => b.addEventListener("click", async () => {
-      if (!confirm(`Restore ${b.dataset.brs}? Your current history, keys and settings are replaced (a copy is saved first).`)) return;
-      try { restored(await send("POST", "/api/admin/restore", { name: b.dataset.brs })); } catch (e) { showSettings(null, e.message, true); }
+      if (!confirm(`Restore ${b.dataset.brs}? Your current history and settings are replaced; keys stay (a copy is saved first).`)) return;
+      try { restored(await send("POST", "/api/admin/restore", { name: b.dataset.brs }),
+                     () => send("POST", "/api/admin/restore", { name: b.dataset.brs, import_keys: true })); }
+      catch (e) { showSettings(null, e.message, true); }
     }));
     $("dFile").addEventListener("change", async () => {
       const f = $("dFile").files[0]; if (!f) return;
-      if (!confirm(`Restore ${f.name}? Your current history, keys and settings are replaced (a copy is saved first).`)) return;
-      try {
-        const r = await fetch("/api/admin/restore", { method: "POST", body: f, headers: { ...headers, "Content-Type": "application/zip" } });
+      if (!confirm(`Restore ${f.name}? Your current history and settings are replaced; keys stay (a copy is saved first).`)) return;
+      const upload = async (keys) => {
+        const r = await fetch("/api/admin/restore" + (keys ? "?import_keys=1" : ""), { method: "POST", body: f, headers: { ...headers, "Content-Type": "application/zip" } });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-        restored(j);
-      } catch (e) { showSettings(null, e.message, true); }
+        return j;
+      };
+      try { restored(await upload(false), () => upload(true)); } catch (e) { showSettings(null, e.message, true); }
     });
   }
 

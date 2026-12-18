@@ -47,6 +47,17 @@ Each section becomes that release's notes on GitHub.
   release, and the mod is never completed from a server.
 - Computers set up by v0.6.1 and earlier make one last copy from the server's `/dist`
   (kept, with `verify.py` added, for that transition) and update from GitHub after that.
+- Backups no longer hold keys. Before, every backup (downloads, weekly snapshots) carried
+  `accounts.json` with working keys. Now what the dashboard saves and hands out is
+  portable: the history, the exportable settings and the names given to sign-ins, with
+  a manifest saying so (format 2, mode, components, whether credentials are inside).
+  Restoring keeps this computer's keys and accounts, lists accounts in the restored
+  history that have no key here, and keeps settings the backup doesn't carry (such as
+  the update policy). The complete state, keys included, is saved to `data/recovery`
+  before every restore; the dashboard never lists or serves it.
+- Backups from v0.6.1 and earlier still restore; their keys are imported only when you
+  choose to. At start, such backups in `data/backups` move to `data/recovery/legacy`,
+  leaving a copy without keys in their place.
 
 **Fixes**
 - Reconnecting a profile with `--no-telemetry` (or the installer's `-NoTelemetryConfig`)

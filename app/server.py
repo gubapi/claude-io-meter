@@ -1260,7 +1260,12 @@ class Handler(BaseHTTPRequestHandler):
             f = srv.backups_dir / name
             if not re.fullmatch(r"[\w.-]+\.zip", name) or not f.is_file():
                 raise HTTPError(404, "no such backup")
-            self._send(200, f.read_bytes(), "application/zip",
+            try:  # only portable backups leave this computer
+                blob = backup_mod.to_portable(f) if backup_mod.inspect(f).get("has_credentials") \
+                    else f.read_bytes()
+            except backup_mod.BackupError as e:
+                raise HTTPError(400, str(e))
+            self._send(200, blob, "application/zip",
                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
         elif path.startswith("/api/sessions/"):
             sid = unquote(path[len("/api/sessions/"):])
@@ -1428,7 +1433,8 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
             tmp = f.name
         try:
-            self._json(200, self.server.restore(tmp))
+            qs = parse_qs(urlparse(self.path).query)
+            self._json(200, self.server.restore(tmp, import_keys=qs.get("import_keys", [""])[0] == "1"))
         finally:
             os.unlink(tmp)
 
@@ -1509,7 +1515,7 @@ class Handler(BaseHTTPRequestHandler):
             f = srv.backups_dir / name
             if not re.fullmatch(r"[\w.-]+\.zip", name) or not f.is_file():
                 raise HTTPError(404, "no such backup")
-            self._json(200, srv.restore(str(f)))
+            self._json(200, srv.restore(str(f), import_keys=data.get("import_keys") is True))
             return
 
         if path.startswith("/api/admin/updates"):
@@ -1595,7 +1601,8 @@ class Server(ThreadingHTTPServer):
             connect.default_data_dir() if connect else HERE.parent / "data")
         self.accounts_path = auth.path
         self.config = config or config_mod.Config(self.data_dir / "config.json")
-        self.backups_dir = self.data_dir / "backups"
+        self.backups_dir = self.data_dir / "backups"      # portable: listed and served by the dashboard
+        self.recovery_dir = self.data_dir / "recovery"    # complete, keys included: never served
         self.retention_default = retention_days
         self.notifier = notifier or alerts_mod.Notifier(lambda: self.dashboard_url())
         self.alerts = alerts_mod.AlertEngine(store, self.config, self.notifier,
@@ -1604,6 +1611,13 @@ class Server(ThreadingHTTPServer):
         self.maintenance = threading.RLock()
         self.legacy_send = None  # last time data came in with an old admin key
         self._recover_restore()  # before serving anything
+        try:  # older backups with keys don't stay where the dashboard serves them
+            moved = backup_mod.separate_legacy(self.backups_dir, self.recovery_dir)
+            if moved:
+                sys.stderr.write(f"backups: moved {len(moved)} older backup(s) with keys to "
+                                 "recovery/legacy; portable copies stay in backups\n")
+        except Exception as e:
+            sys.stderr.write(f"backups: couldn't separate older backups ({e.__class__.__name__})\n")
 
     # ---- addresses -----------------------------------------------------------
     @property
@@ -1719,18 +1733,32 @@ class Server(ThreadingHTTPServer):
             sys.stderr.write(f"restore: couldn't undo an interrupted restore ({e.__class__.__name__}); "
                              f"the saved state stays in {backup_mod.PENDING}\n")
 
-    def restore(self, zip_path) -> dict:
+    def restore(self, zip_path, import_keys=False) -> dict:
+        """
+        Restore history and settings; this computer's keys stay unless import_keys and
+        the backup holds keys (only backups from v0.6.1 and earlier, or local recovery
+        copies, do). The complete current state is saved to data/recovery first, and a
+        portable copy to data/backups, so the restore can be undone from the dashboard.
+        """
         if not self.maintenance.acquire(blocking=False):
             raise HTTPError(409, "a restore is already running")
         try:
             backup_mod.inspect(zip_path)
             backup_mod.snapshot(self.store, self.accounts_path, self.config.path, VERSION,
+                                self.recovery_dir, prefix="before-restore", keep=3, mode="local")
+            backup_mod.snapshot(self.store, self.accounts_path, self.config.path, VERSION,
                                 self.backups_dir, prefix="before-restore", keep=3)
-            return backup_mod.restore_backup(
+            res = backup_mod.restore_backup(
                 self.store, self.accounts_path, self.config.path, zip_path,
                 migrate=self.store.migrate, validate_config=config_mod.validate,
                 prepare_db=lambda path: Store(str(path)).db.close(),
-                reload=self._reload_state, pending_dir=self.data_dir / backup_mod.PENDING)
+                reload=self._reload_state, pending_dir=self.data_dir / backup_mod.PENDING,
+                import_keys=import_keys)
+            # accounts in the restored history with no sending key here: set them up again
+            res["relink"] = sorted(a for a in self.store.last_seen()
+                                   if a != DEFAULT_ACCOUNT and not looks_like_identity(a)
+                                   and not self.auth.token_for(a))
+            return res
         except backup_mod.RestoreFailed as e:
             raise HTTPError(500, str(e))
         except backup_mod.BackupError as e:

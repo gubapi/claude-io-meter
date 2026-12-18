@@ -373,11 +373,30 @@ it off under **Settings → Server**.
 | **Phone** | the steps below |
 
 **Backups** are one zip each: a consistent copy of the database taken while the server
-runs, plus your keys and settings. A backup is saved to `data/backups` every week (the
-last 4 are kept), and you can download one or save one at any time. Restoring, from that
-list or from a file, saves the current state first. It's all or nothing: the backup is
+runs, plus your settings and the names you gave sign-ins. **They hold no keys**, so a
+downloaded copy can't be used to send data or open the dashboard. Treat them as private
+anyway: the history includes project and session names and sign-in emails. A backup is
+saved to `data/backups` every week (the last 4 are kept), and you can download one or
+save one at any time.
+
+**Restoring**, from that list or from a file, replaces the history and settings and keeps
+this computer's keys and accounts. The restore lists accounts in the history that have
+no key here, so you know which computers to set up again. Settings only cover what a
+backup carries (alerts, status line, data, tray, health); this computer's update policy
+and anything a newer version added stay as they are. It's all or nothing: the backup is
 checked before anything changes, and if applying it fails, the database, keys and
 settings all go back to how they were.
+
+Before every restore, the current state is saved twice: as a backup in `data/backups`
+(to undo the restore from the dashboard) and complete, keys included, in
+`data/recovery` (owner-only on macOS/Linux; inside your user profile on Windows). The
+dashboard never lists or serves `data/recovery`; it's there to copy back by hand.
+
+**Backups from v0.6.1 and earlier** held keys. Restoring one keeps this computer's keys
+unless you choose to import the backup's (the dashboard asks after restoring; through
+the API, `{"import_keys": true}` or `?import_keys=1`). When the server starts, it moves
+such backups out of `data/backups` into `data/recovery/legacy` and leaves a copy without
+keys in their place.
 
 **Date range and CSV**: pick **Custom** next to 24h / 7d / 30d for any range of days.
 **Export CSV** downloads every request in the current range and account, one row each,
@@ -622,9 +641,9 @@ hand while the server is stopped.
 | `GET` · `POST /api/admin/settings` | read · change settings (partial JSON, validated) |
 | `POST /api/admin/settings/port` `{port}` | move the server (Windows install) |
 | `POST /api/admin/alerts/test` | send a test notification |
-| `GET /api/admin/backup.zip` | download a backup |
+| `GET /api/admin/backup.zip` | download a backup (no keys) |
 | `POST /api/admin/backups` · `GET /api/admin/backups/<name>` | save a backup in `data/backups` · download one |
-| `POST /api/admin/restore` | restore a zip upload (`Content-Type: application/zip`) or `{name}` of a saved backup |
+| `POST /api/admin/restore` | restore a zip upload (`Content-Type: application/zip`, `?import_keys=1`) or `{name, import_keys?}` of a saved backup; keeps this computer's keys unless `import_keys` and the backup holds keys |
 | `GET /connect/<code>.ps1` · `.sh` | the one-line setup scripts (no auth needed, expire after 15 minutes) |
 | `GET /dist/<file>` | `statusline.py`, `connect.py`, installer scripts, for connect mode |
 

@@ -186,7 +186,9 @@ class EndpointTest(unittest.TestCase):
         srv = self.srv
         alpha = self.call("POST", "/api/admin/accounts", {"name": "alpha"})[1]
         self.token = alpha["admin_token"]
-        snap = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION, srv.backups_dir)
+        # since H5 only a backup with keys, restored with import_keys, writes keys at all
+        snap = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION,
+                               srv.recovery_dir, mode="local")
         self.call("POST", "/api/admin/accounts", {"name": "beta"})
         before = Path(self.auth.path).read_bytes()
         beta_key = self.auth.token_for("beta")
@@ -200,7 +202,7 @@ class EndpointTest(unittest.TestCase):
             return real(src, dst, *a, **kw)
         with mock.patch.object(os, "replace", replace):
             with self.assertRaises(server.HTTPError) as cm:
-                srv.restore(snap)
+                srv.restore(snap, import_keys=True)
         self.assertEqual(failures, [True])
         self.assertEqual(cm.exception.code, 500)
         self.assertNotIn(str(srv.data_dir), cm.exception.msg)

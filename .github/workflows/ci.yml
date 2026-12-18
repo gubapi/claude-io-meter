@@ -250,9 +250,16 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP 'backup.zip'
           Invoke-WebRequest http://127.0.0.1:8787/api/admin/backup.zip -Headers $AuthHeaders -OutFile $zip -UseBasicParsing
           if ((Get-Item $zip).Length -lt 1000) { throw 'backup is too small' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $za = [IO.Compression.ZipFile]::OpenRead($zip)
+          try { $names = @($za.Entries | ForEach-Object FullName) } finally { $za.Dispose() }
+          if ($names -contains 'accounts.json') { throw 'the downloaded backup holds the keys file' }
+          if ($names -notcontains 'names.json' -or $names -notcontains 'iometer.db') { throw "unexpected backup contents: $($names -join ', ')" }
           $b = Api POST /api/admin/backups @{}
           $r = Api POST /api/admin/restore @{ name = $b.created }
           "restored backup with $($r.requests) requests"
+          if ($r.keys -ne 'kept') { throw "restore changed the keys: $($r | ConvertTo-Json -Compress)" }
+          if (-not (Get-ChildItem (Join-Path $root 'data\recovery') -Filter 'before-restore-*.zip')) { throw 'no recovery copy before the restore' }
 
           # port change: server, autostart, profile and status line all follow
           $before = (Invoke-RestMethod http://127.0.0.1:8787/healthz).started
