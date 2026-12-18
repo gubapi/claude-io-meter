@@ -156,6 +156,135 @@ class EndpointTest(unittest.TestCase):
                                 headers={"Origin": "http://evil.example"})
         self.assertEqual(status, 403)
 
+    def test_restore_config_write_failure(self):
+        srv = self.srv
+        cfg = srv.config
+        self.seed(1)
+        cfg.update({"data": {"retention_days": 90}})
+        snap = backup.snapshot(
+            srv.store, self.auth.path, cfg.path,
+            server.VERSION, srv.backups_dir)
+        self.seed(1, account="later")
+        cfg.update({"data": {"retention_days": 14}})
+        real = os.replace
+        failures = []
+
+        def replace(src, dst, *a, **kw):
+            if Path(dst) == cfg.path and not failures:
+                failures.append(True)
+                raise OSError("simulated write failure")
+            return real(src, dst, *a, **kw)
+        errors = (OSError, backup.BackupError, server.HTTPError)
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(errors):
+                srv.restore(snap)
+        self.assertEqual(failures, [True])
+        self.assertEqual(cfg.get("data", "retention_days"), 14)
+        self.assertEqual(srv.store.stats()["requests"], 2)
+
+    def test_restore_failure_puts_keys_back(self):
+        srv = self.srv
+        alpha = self.call("POST", "/api/admin/accounts", {"name": "alpha"})[1]
+        self.token = alpha["admin_token"]
+        snap = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION, srv.backups_dir)
+        self.call("POST", "/api/admin/accounts", {"name": "beta"})
+        before = Path(self.auth.path).read_bytes()
+        beta_key = self.auth.token_for("beta")
+        real = os.replace
+        failures = []
+
+        def replace(src, dst, *a, **kw):
+            if Path(dst) == Path(self.auth.path) and not failures:
+                failures.append(True)
+                raise OSError("simulated write failure")
+            return real(src, dst, *a, **kw)
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(server.HTTPError) as cm:
+                srv.restore(snap)
+        self.assertEqual(failures, [True])
+        self.assertEqual(cm.exception.code, 500)
+        self.assertNotIn(str(srv.data_dir), cm.exception.msg)
+        self.assertEqual(Path(self.auth.path).read_bytes(), before)
+        self.assertEqual(self.auth.token_for("beta"), beta_key)  # still accepted
+        self.assertEqual(self.call("GET", "/api/admin/accounts")[0], 200)
+        self.assertFalse((srv.data_dir / backup.PENDING).exists())
+
+    def test_restore_removes_a_file_that_was_not_there(self):
+        srv = self.srv
+        self.seed(1)
+        srv.config.update({"tray": {"enabled": False}})
+        snap = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION, srv.backups_dir)
+        srv.config.path.unlink()  # no settings file before the restore
+        real = os.replace
+
+        def replace(src, dst, *a, **kw):
+            if Path(dst) == srv.config.path:
+                real(src, dst, *a, **kw)
+                raise OSError("disk full right after")
+            return real(src, dst, *a, **kw)
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(server.HTTPError):
+                srv.restore(snap)
+        self.assertFalse(srv.config.path.exists())
+
+    def test_invalid_backup_changes_nothing(self):
+        srv = self.srv
+        self.seed(2)
+        good = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION, srv.backups_dir)
+        bad = Path(self.tmp.name) / "bad.zip"
+        with zipfile.ZipFile(good) as z, zipfile.ZipFile(bad, "w") as out:
+            for n in z.namelist():
+                out.writestr(n, z.read(n))
+            out.writestr("config.json", json.dumps({"alerts": {"five_hour": [500]}}))
+        self.seed(1, account="later")
+        with self.assertRaises(server.HTTPError) as cm:
+            srv.restore(str(bad))
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("settings", cm.exception.msg)
+        self.assertEqual(srv.store.stats()["requests"], 3)
+
+    def test_interrupted_restore_is_undone_at_start(self):
+        srv = self.srv
+        self.seed(1)
+        srv.config.update({"data": {"retention_days": 90}})
+        snap = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION, srv.backups_dir)
+        self.seed(2, account="later")
+        srv.config.update({"data": {"retention_days": 30}})
+
+        def crash():
+            raise KeyboardInterrupt  # the process dies half way: no chance to undo
+        with self.assertRaises(KeyboardInterrupt):
+            backup.restore_backup(srv.store, self.auth.path, srv.config.path, snap, reload=crash,
+                                  pending_dir=srv.data_dir / backup.PENDING)
+        self.assertEqual(srv.config.get("data", "retention_days"), 90)  # half applied
+        self.assertTrue((srv.data_dir / backup.PENDING / "journal.json").exists())
+        srv._recover_restore()  # what the next start does
+        self.assertEqual(srv.config.get("data", "retention_days"), 30)
+        self.assertEqual(srv.store.stats()["requests"], 3)
+        self.assertFalse((srv.data_dir / backup.PENDING).exists())
+
+    def test_a_write_during_restore_is_not_lost(self):
+        srv = self.srv
+        self.seed(1)
+        snap = backup.snapshot(srv.store, self.auth.path, srv.config.path, server.VERSION, srv.backups_dir)
+        real_reload = srv._reload_state
+
+        def slow_reload():
+            time.sleep(0.6)
+            real_reload()
+        done = []
+        with mock.patch.object(srv, "_reload_state", slow_reload):
+            th = threading.Thread(target=lambda: done.append(srv.restore(snap)))
+            th.start()
+            time.sleep(0.2)  # the restore holds the database now
+            status, _ = self.call("POST", "/ingest/statusline", {
+                "session_id": "mid", "account": "work",
+                "rate_limits": {"five_hour": {"used_percentage": 33, "resets_at": int(time.time()) + 3600}}})
+            th.join(5)
+        self.assertEqual(status, 200)
+        self.assertTrue(done and done[0]["ok"])
+        self.assertEqual(srv.store.latest_limits()["work"]["five_hour_pct"], 33)
+
     def test_saved_backups(self):
         self.seed(3)
         status, r = self.call("POST", "/api/admin/backups", {})

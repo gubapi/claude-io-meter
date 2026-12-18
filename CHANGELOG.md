@@ -15,6 +15,14 @@ Each section becomes that release's notes on GitHub.
   same value the meter uses.
 - A profile whose `settings.json` can't be written now reports an error and keeps its
   earlier record, so the next attempt cleans up correctly.
+- Restoring a backup is all or nothing. Before, the database was replaced first, so a
+  failure writing the keys or settings left a mix of old and new. Now the backup is
+  checked on copies (allowed files only, size, JSON shape, settings validation, database
+  integrity, migrations), the current state is saved with a journal, and the backup is
+  applied while incoming data waits. If anything fails, the database, keys and settings
+  all go back, including a file that didn't exist before. A restore cut short by a crash
+  is undone when the server next starts. Account and settings changes wait for a running
+  restore; data that arrives meanwhile is written afterwards, not lost.
 
 ## v0.6.1 — 2026-12-17
 

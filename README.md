@@ -321,7 +321,9 @@ it off under **Settings → Server**.
 **Backups** are one zip each: a consistent copy of the database taken while the server
 runs, plus your keys and settings. A backup is saved to `data/backups` every week (the
 last 4 are kept), and you can download one or save one at any time. Restoring, from that
-list or from a file, saves the current state first.
+list or from a file, saves the current state first. It's all or nothing: the backup is
+checked before anything changes, and if applying it fails, the database, keys and
+settings all go back to how they were.
 
 **Date range and CSV**: pick **Custom** next to 24h / 7d / 30d for any range of days.
 **Export CSV** downloads every request in the current range and account, one row each,

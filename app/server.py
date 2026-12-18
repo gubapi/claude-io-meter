@@ -961,7 +961,11 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch(self._post)
 
     def do_DELETE(self):
-        self._dispatch(self._delete)
+        self._dispatch(self._delete_locked)
+
+    def _delete_locked(self):
+        with self.server.maintenance:  # waits for a running restore
+            self._delete()
 
     # -- helpers for the account manager --------------------------------
     def _is_local(self) -> bool:
@@ -1218,7 +1222,8 @@ class Handler(BaseHTTPRequestHandler):
             self._restore_upload()
             return
         if path.startswith("/api/admin/"):
-            self._admin_post(path)
+            with self.server.maintenance:
+                self._admin_post(path)
             return
         if path not in ("/v1/logs", "/v1/metrics", "/ingest/statusline"):
             raise HTTPError(404, "not found")
@@ -1427,6 +1432,9 @@ class Server(ThreadingHTTPServer):
         self.notifier = notifier or alerts_mod.Notifier(lambda: self.dashboard_url())
         self.alerts = alerts_mod.AlertEngine(store, self.config, self.notifier,
                                              log=lambda m: verbose and sys.stderr.write(m + "\n"))
+        # held by a restore; other admin writes wait for it (ingestion waits on the store lock)
+        self.maintenance = threading.RLock()
+        self._recover_restore()  # before serving anything
 
     # ---- addresses -----------------------------------------------------------
     @property
@@ -1516,17 +1524,41 @@ class Server(ThreadingHTTPServer):
             self.start_tray()
         return self.settings_payload()
 
+    def _reload_state(self) -> None:
+        """After the database, keys or settings were replaced underneath us."""
+        self.store._last_limit.clear()
+        self.auth.mtime = None  # force a re-read even within the same second
+        self.auth._reload()
+        self.config.load()
+
+    def _recover_restore(self) -> None:
+        pending = self.data_dir / backup_mod.PENDING
+        try:
+            if backup_mod.recover(self.store, self.accounts_path, self.config.path, pending,
+                                  reload=self._reload_state, migrate=self.store.migrate):
+                sys.stderr.write("restore: an interrupted restore was undone\n")
+        except Exception as e:
+            sys.stderr.write(f"restore: couldn't undo an interrupted restore ({e.__class__.__name__}); "
+                             f"the saved state stays in {backup_mod.PENDING}\n")
+
     def restore(self, zip_path) -> dict:
+        if not self.maintenance.acquire(blocking=False):
+            raise HTTPError(409, "a restore is already running")
         try:
             backup_mod.inspect(zip_path)
             backup_mod.snapshot(self.store, self.accounts_path, self.config.path, VERSION,
                                 self.backups_dir, prefix="before-restore", keep=3)
-            res = backup_mod.restore_backup(self.store, self.accounts_path, self.config.path,
-                                            zip_path, migrate=self.store.migrate)
+            return backup_mod.restore_backup(
+                self.store, self.accounts_path, self.config.path, zip_path,
+                migrate=self.store.migrate, validate_config=config_mod.validate,
+                prepare_db=lambda path: Store(str(path)).db.close(),
+                reload=self._reload_state, pending_dir=self.data_dir / backup_mod.PENDING)
+        except backup_mod.RestoreFailed as e:
+            raise HTTPError(500, str(e))
         except backup_mod.BackupError as e:
             raise HTTPError(400, str(e))
-        self.auth._reload()
-        return res
+        finally:
+            self.maintenance.release()
 
     def tray_available(self) -> bool:
         return os.name == "nt" and (HERE / "tray.ps1").is_file()
