@@ -112,9 +112,17 @@ class AdminTest(unittest.TestCase):
         self.assertIn("-Account 'work'", ps)
         self.assertIn("-ClaudeConfigDir '~/.claude-work'", ps)
         self.assertIn(body["manual"]["token"], ps)
+        # configuration only: the code comes from the GitHub release, never from /dist (H3)
+        self.assertIn(server.INSTALLER_URL, ps)
+        self.assertIn(f"-Ref 'v{server.VERSION}'", ps)
+        self.assertNotIn("/dist/", ps)
         status, sh = self.call("GET", f"/connect/{code}.sh", token=None)
         self.assertEqual(status, 200)
         self.assertIn("connect.py\" wire", sh)
+        self.assertNotIn("/dist/", sh)
+        boot = sh.split("<<'IOMETER_SETUP'\n", 1)[1].split("IOMETER_SETUP\n", 1)[0]
+        compile(boot, "setup", "exec")
+        self.assertIn("install_client(app, sys.argv[2], fallback_latest=True)", boot)
         self.assertEqual(self.call("GET", "/connect/nope.ps1", token=None)[0], 410)
         # fresh link for an existing account
         status, again = self.call("POST", "/api/admin/accounts/work/link", {})
@@ -122,7 +130,8 @@ class AdminTest(unittest.TestCase):
         self.assertNotEqual(again["link"]["windows"], body["link"]["windows"])
 
     def test_dist_files(self):
-        for f in ("statusline.py", "connect.py", "VERSION", "install.ps1", "uninstall.ps1"):
+        # still served for clients set up by v0.6.1 and earlier (see DIST_FILES)
+        for f in ("statusline.py", "connect.py", "verify.py", "VERSION", "install.ps1", "uninstall.ps1"):
             self.assertEqual(self.call("GET", f"/dist/{f}", token=None)[0], 200, f)
         self.assertEqual(self.call("GET", "/dist/server.py", token=None)[0], 404)
         self.assertEqual(self.call("GET", "/dist/../app/server.py", token=None)[0], 404)

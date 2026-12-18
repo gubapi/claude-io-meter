@@ -71,9 +71,9 @@ stores everything in a local SQLite file, and installs on Windows with one line.
   account sends with its own key, which can't open the dashboard. A view link shows
   one account's numbers, read-only, to whoever you give it.
 - **Updates itself**: installs follow this repo's GitHub Releases, weekly or within an
-  hour of a new release. Each release is tested before it replaces anything, the
-  previous version stays one click away, and computers connected to your server follow
-  its version.
+  hour of a new release. Each release is verified and tested before it replaces
+  anything, the previous version stays one click away, and computers connected to your
+  server follow its version, getting the files from GitHub, verified.
 - **Settings in the dashboard**: alerts, what the status line shows, history length,
   port, and backups you can download and restore.
 - **On your phone**: the dashboard installs to your home screen, and works privately
@@ -201,9 +201,12 @@ once, with no restart.
   a `claude-work` command. Open a new terminal, run `claude-work`, type `/login` the
   first time and sign in with that account. Your other profile is untouched.
 - **On another computer**, copy the one-line command the dashboard shows and run it
-  there. It installs only the status line (plus a private Python on Windows) and
-  connects that computer's Claude Code profile. The link works for 15 minutes, and
-  **Set up another computer** makes a fresh one.
+  there. It installs only the status line and the mod (plus a private Python on
+  Windows) and connects that computer's Claude Code profile. The command carries only
+  the server's address, the account's sending key and the account name: the files come
+  from the GitHub release matching your server's version, verified before they're
+  used, never from your server. The link works for 15 minutes, and **Set up another
+  computer** makes a fresh one.
 
 <img src="docs/accounts-added.png" alt="Account added: ready on this computer, plus commands for other computers" width="560">
 
@@ -467,9 +470,26 @@ started the installer in a way Windows PowerShell can quit on, so **Update now**
 on "Updating". Run the install line once by hand to get v0.5.1 or later. Updates work
 from there on.
 
-**Computers connected to your server** (through an Accounts link) keep their status
-line at the server's version on their own. They check at most every 6 hours, and only
-when the versions differ.
+**Computers connected to your server** (through an Accounts link) follow its version,
+but never take code from it. The server only says which version it runs. When that's
+newer, the status line starts `connect.py self-update` in a separate process (at most
+once every 6 hours, never slowing the status line down), which downloads that release
+from GitHub, verifies it like any update, and swaps in the client files all at once,
+keeping the previous ones in `app.previous-client`. Then it adds what the new version
+wires (such as the mod) to that computer's profiles, leaving out profiles set up with
+`--no-mod` and ones that no longer use the meter's status line. If anything fails,
+nothing changes and it tries again later. On that computer:
+
+```bash
+python3 app/connect.py updates manual    # only show "update x.y.z" in the status line
+python3 app/connect.py self-update       # ...and install it when you choose (verified)
+python3 app/connect.py updates auto --verify strict   # back to automatic; require gh
+```
+
+(On Windows: `& "$env:LOCALAPPDATA\Programs\claude-io-meter\python\python.exe" "$env:LOCALAPPDATA\Programs\claude-io-meter\app\connect.py" ...`.)
+Computers set up by v0.6.1 and earlier still copy the status line from the server one
+last time (the server keeps `/dist` for that during the transition); that copy brings
+the new client, and from then on they update as described here.
 
 ## macOS, Linux and Docker
 

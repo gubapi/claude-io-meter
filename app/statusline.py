@@ -285,55 +285,90 @@ def forward(p, settings):
 SYNC_EVERY = 6 * 3600
 
 
-# the io-meter mod for the desktop app and VS Code (kept in step with connect.py's list)
-MOD_FILES = ("mod/.claude-plugin/marketplace.json", "mod/io-meter/.claude-plugin/plugin.json",
-             "mod/io-meter/hooks/hooks.json", "mod/io-meter/hooks/register.js")
+def _ver(v) -> tuple:
+    import re
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else ()
 
 
-def follow_server(settings, server_version, opener):
-    """
-    On a computer connected to someone else's server (no server.py here), keep
-    this script and connect.py at the server's version. Checked at most every
-    6 hours; files are swapped atomically and VERSION goes last.
-    """
+def _client_dirs():
     here = Path(__file__).resolve().parent
+    return here, here.parent / "data"
+
+
+def follow_server(settings, server_version, opener=None):
+    """
+    On a computer connected to someone else's server (no server.py here), notice when
+    the server runs a newer version. Code never comes from the server: unless updates
+    are set to manual (`connect.py updates manual`), this starts `connect.py self-update`
+    in a separate process, which gets that release from GitHub and verifies it first.
+    At most one attempt every 6 hours; the status line itself never waits for it.
+    """
+    here, data = _client_dirs()
     if not server_version or (here / "server.py").exists() or (here.parent / ".git").exists():
         return
     try:
         local = (here / "VERSION").read_text(encoding="utf-8").strip()
     except OSError:
         local = ""
-    if local == server_version.strip():
+    if not _ver(server_version) or (_ver(local) and _ver(server_version) <= _ver(local)):
         return
-    marker = here / ".last-sync"
-    if marker.exists() and time.time() - marker.stat().st_mtime < SYNC_EVERY:
+    state_path = data / "client-update.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        state = {}
+    now = time.time()
+    if state.get("available") == server_version and now - (state.get("tried") or 0) < SYNC_EVERY:
         return
-    marker.touch()
-    for name in ("statusline.py", "connect.py", *MOD_FILES, "VERSION"):
-        try:
-            with opener.open(f"{settings['url']}/dist/{name}", timeout=3) as r:
-                body = r.read()
-        except urllib.error.HTTPError:
-            if name in MOD_FILES:
-                continue  # an older server without the mod
-            raise
-        if not body:
-            return
-        if name.endswith(".py"):
-            compile(body.decode("utf-8"), name, "exec")  # don't install something broken
-        target = here / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".new")
-        tmp.write_bytes(body)
-        os.replace(tmp, target)
-    if (here / "connect.py").exists():  # new versions can wire more (the mod): add it
-        try:
-            subprocess.Popen([sys.executable, str(here / "connect.py"), "refresh"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, close_fds=True,
-                             creationflags=0x08000000 if os.name == "nt" else 0)
-        except OSError:
-            pass
+    try:
+        prefs = json.loads((data / "client-updates.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prefs = {}
+    manual = isinstance(prefs, dict) and prefs.get("updates") == "manual"
+    state.update({"available": server_version, "seen": now})
+    if not manual:
+        state["tried"] = now
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_name(state_path.name + ".tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, state_path)
+    except OSError:
+        return
+    if manual or not (here / "connect.py").exists():
+        return
+    try:
+        log = open(data / "client-update.log", "a", encoding="utf-8")
+    except OSError:
+        log = subprocess.DEVNULL
+    try:
+        subprocess.Popen([sys.executable, str(here / "connect.py"), "--data-dir", str(data),
+                          "self-update", "--version", server_version],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, close_fds=True,
+                         creationflags=0x08000000 | 0x00000200 if os.name == "nt" else 0,
+                         start_new_session=os.name != "nt")
+    except OSError:
+        pass
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
+
+
+def update_notice():
+    """'update 0.8.0' when the server runs a newer version and updates are manual."""
+    here, data = _client_dirs()
+    try:
+        state = json.loads((data / "client-update.json").read_text(encoding="utf-8"))
+        prefs = json.loads((data / "client-updates.json").read_text(encoding="utf-8"))
+        local = (here / "VERSION").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    avail = state.get("available") if isinstance(state, dict) else None
+    if isinstance(prefs, dict) and prefs.get("updates") == "manual" and _ver(avail) > _ver(local):
+        return f"update {avail}"
+    return None
 
 
 def main():
@@ -350,8 +385,11 @@ def main():
         return
     cache = read_cache(settings)
     fresh = time.time() - (cache.get("at") or 0) < 900  # a forecast older than 15 min is stale
-    print(render(p, settings["account"], cache.get("prefs"),
-                 cache.get("forecast") if fresh else None), flush=True)
+    line = render(p, settings["account"], cache.get("prefs"), cache.get("forecast") if fresh else None)
+    notice = update_notice()
+    if notice:
+        line += paint(" │ ", "dim") + paint(notice, "yellow")
+    print(line, flush=True)
     if os.environ.get("IOMETER_DISABLE") != "1":
         forward(p, settings)
 

@@ -12,6 +12,10 @@ computers. Stdlib only.
     connect.py move   --from URL --to URL        # server moved to another port/host
     connect.py refresh                           # add the mod to profiles wired earlier
     connect.py list
+    connect.py self-update [--version X]         # computer connected to another server:
+                                                 # get that version from GitHub, verified
+    connect.py updates (auto | manual | show)    # ...on its own when the server moves on,
+                                                 # or only when you run self-update
 
 What "wire" changes in <config-dir>/settings.json (backed up first, once, as
 settings.json.before-io-meter):
@@ -30,6 +34,13 @@ command that starts Claude Code with that profile.
 Everything it changes is recorded in data/profiles.json, so "unwire" can put the
 previous status line and env values back. The Windows uninstaller reads the
 same file.
+
+Code never comes from the server. On a computer connected to someone else's server,
+the server only says which version it runs; the status line then starts
+`connect.py self-update` in a separate process (unless updates are set to manual),
+which downloads that release's app.zip from GitHub, verifies it like the server's
+own updater does (verify.py), and swaps in the client files, keeping the previous
+ones in app.previous-client.
 """
 from __future__ import annotations
 
@@ -43,6 +54,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -55,6 +67,9 @@ MOD_MARKET = "claude-io-meter"
 MOD_ID = "io-meter@" + MOD_MARKET
 MOD_FILES = ("mod/.claude-plugin/marketplace.json", "mod/io-meter/.claude-plugin/plugin.json",
              "mod/io-meter/hooks/hooks.json", "mod/io-meter/hooks/register.js")
+# what a computer connected to another server runs (VERSION goes last when swapping)
+CLIENT_FILES = ("statusline.py", "connect.py", "verify.py", *MOD_FILES, "VERSION")
+WIN_SCRIPTS = ("install.ps1", "uninstall.ps1")  # next to app/ in a Windows install
 
 
 class ConnectError(Exception):
@@ -253,19 +268,15 @@ def mod_dir() -> Path:
     return HERE / "mod"
 
 
-def ensure_mod(server: str) -> Path:
-    """The mod's folder next to this script; on a connected computer, fetched from the server."""
-    d = mod_dir()
+def ensure_mod(server: str | None = None) -> Path:
+    """
+    The mod's folder next to this script. It comes with the installed (verified) files
+    and is never completed from a server or anywhere else.
+    """
     missing = [f for f in MOD_FILES if not (HERE / f).is_file()]
-    for f in missing:
-        with urllib.request.urlopen(f"{server}/dist/{f}", timeout=10) as r:
-            body = r.read()
-        target = HERE / f
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".new")
-        tmp.write_bytes(body)
-        os.replace(tmp, target)
-    return d
+    if missing:
+        raise ConnectError(f"this install has no {missing[0]}; run the setup again to get the mod")
+    return mod_dir()
 
 
 def find_claude() -> str | None:
@@ -707,6 +718,217 @@ def move(old: str, new: str, data_dir=None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# client updates (a computer connected to another server)
+# ---------------------------------------------------------------------------
+def _ver(v) -> tuple:
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else ()
+
+
+def _api() -> str:
+    return (os.environ.get("IOMETER_UPDATE_API") or "https://api.github.com").rstrip("/")
+
+
+def _repo() -> str:
+    return os.environ.get("IOMETER_REPO") or "gubapi/claude-io-meter"
+
+
+def _verify_mod():
+    if "verify" in sys.modules:  # the setup script loads it before this module
+        return sys.modules["verify"]
+    sys.path.insert(0, str(HERE))
+    try:
+        import verify
+    except ImportError:
+        raise ConnectError("this install has no verify.py; run the setup again")
+    return verify
+
+
+def _get(url, accept="application/vnd.github+json", timeout=60):
+    if not _verify_mod().safe_url(url):
+        raise ConnectError("refusing a download that isn't over HTTPS")
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "claude-io-meter-client"})
+    handlers = []
+    if re.match(r"^http://(127\.0\.0\.1|localhost)[:/]", url):
+        handlers.append(urllib.request.ProxyHandler({}))
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return 404, e.headers, b""
+        raise
+
+
+def client_prefs(data_dir) -> dict:
+    p = read_json(Path(data_dir) / "client-updates.json", {}) or {}
+    return {"updates": p.get("updates") if p.get("updates") in ("auto", "manual") else "auto",
+            "verify": p.get("verify") if p.get("verify") in ("auto", "strict") else "auto"}
+
+
+def set_client_prefs(data_dir, updates=None, verify=None) -> dict:
+    prefs = client_prefs(data_dir)
+    if updates:
+        if updates not in ("auto", "manual"):
+            raise ConnectError("updates must be auto or manual")
+        prefs["updates"] = updates
+    if verify:
+        if verify not in ("auto", "strict"):
+            raise ConnectError("verify must be auto or strict")
+        prefs["verify"] = verify
+    write_json(Path(data_dir) / "client-updates.json", prefs)
+    return prefs
+
+
+def install_client(app_dir, tag=None, fallback_latest=False, policy="auto", gh=False) -> dict:
+    """
+    Put a release's client files (CLIENT_FILES) in app_dir, from GitHub, verified before
+    anything is unpacked. All or nothing: the previous files go to app.previous-client
+    and come back if the swap fails.
+    """
+    verify = _verify_mod()
+    app_dir = Path(app_dir)
+    try:
+        status, _, body = _get(f"{_api()}/repos/{_repo()}/releases/" + (f"tags/{tag}" if tag else "latest"))
+        if status == 404 and tag and fallback_latest:
+            status, _, body = _get(f"{_api()}/repos/{_repo()}/releases/latest")
+    except (OSError, urllib.error.URLError) as e:
+        raise ConnectError(f"couldn't reach GitHub ({getattr(e, 'reason', None) or type(e).__name__}); nothing changed")
+    if status != 200 or not body:
+        raise ConnectError(f"no release {tag or ''} on GitHub; nothing changed".replace("  ", " "))
+    rel = json.loads(body)
+    tag = rel.get("tag_name") or tag
+    asset = next((a for a in rel.get("assets") or [] if a.get("name") == "app.zip"), None)
+    if not asset:
+        raise ConnectError(f"release {tag} has no app.zip package to verify; nothing changed")
+    status, _, blob = _get(asset.get("browser_download_url") or "", "application/octet-stream", 180)
+    if status != 200 or not blob:
+        raise ConnectError(f"couldn't download {tag}; nothing changed")
+    try:
+        evidence = verify.verify_asset(blob, asset, _repo(), tag, _api(), _get, policy, gh=gh)
+    except verify.VerifyError as e:
+        raise ConnectError(f"{tag} failed verification ({e}); nothing changed")
+
+    import io
+    import zipfile
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        names = z.namelist()
+        tops = {n.split("/", 1)[0] for n in names}
+        if len(tops) != 1:
+            raise ConnectError("unexpected package layout; nothing changed")
+        top = tops.pop()
+        for f in CLIENT_FILES:
+            try:
+                files[f] = z.read(f"{top}/app/{f}")
+            except KeyError:
+                raise ConnectError(f"the package has no {f}; nothing changed")
+        for f in WIN_SCRIPTS:
+            if f"{top}/install/{f}" in names:
+                files["../" + f] = z.read(f"{top}/install/{f}")
+    if _ver(files["VERSION"].decode()) != _ver(tag):
+        raise ConnectError(f"release {tag} contains VERSION {files['VERSION'].decode().strip()}; nothing changed")
+    for f, data in files.items():
+        if f.endswith(".py"):
+            try:
+                compile(data.decode("utf-8"), f, "exec")
+            except SyntaxError as e:
+                raise ConnectError(f"{f} in {tag} doesn't compile ({e.msg}); nothing changed")
+
+    root = app_dir.parent
+    stage = root / f".client-update-{os.getpid()}"
+    backup = root / "app.previous-client"
+    shutil.rmtree(stage, ignore_errors=True)
+    try:
+        for f, data in files.items():
+            if f.startswith("../") and not (root / f[3:]).exists():
+                continue  # only where a Windows install keeps them
+            target = stage / f.replace("../", "_up/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        (stage / "RELEASE.json").write_text(json.dumps({**evidence, "by": "client",
+                                                        "checked_at": time.time()}, indent=2),
+                                            encoding="utf-8")
+        old = ""
+        try:
+            old = (app_dir / "VERSION").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        if (app_dir / "connect.py").exists():  # keep a way back
+            shutil.rmtree(backup, ignore_errors=True)
+            for f in (*CLIENT_FILES, "RELEASE.json"):
+                if (app_dir / f).is_file():
+                    (backup / f).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(app_dir / f, backup / f)
+        done = []
+        try:
+            for f in (*[x for x in files if x != "VERSION"], "RELEASE.json", "VERSION"):
+                src = stage / f.replace("../", "_up/")
+                if not src.exists():
+                    continue
+                dest = (root / f[3:]) if f.startswith("../") else (app_dir / f)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, dest)
+                done.append(f)
+        except OSError as e:  # put back what was swapped
+            for f in done:
+                if f.startswith("../"):
+                    continue
+                prev = backup / f
+                if prev.is_file():
+                    shutil.copy2(prev, app_dir / f)
+                else:
+                    (app_dir / f).unlink(missing_ok=True)
+            raise ConnectError(f"couldn't replace the client files ({e.strerror or e}); the previous ones are back")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return {"ok": True, "changed": True, "version": tag.lstrip("vV"), "previous": old or None,
+            "evidence": evidence}
+
+
+def self_update(data_dir=None, version=None, force=False) -> dict:
+    """Bring this computer's client to `version` (the server's) from GitHub, verified."""
+    data_dir = expand(data_dir) if data_dir else default_data_dir()
+    if (HERE / "server.py").exists():
+        raise ConnectError("this computer runs the server, which updates itself (dashboard: Updates)")
+    if (HERE.parent / ".git").exists():
+        raise ConnectError("this is a git checkout: update it with git pull")
+    try:
+        local = (HERE / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        local = ""
+    if version and _ver(version) and _ver(local) and _ver(version) <= _ver(local) and not force:
+        return {"ok": True, "changed": False, "version": local}
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock = data_dir / "client-update.lock"
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        if time.time() - lock.stat().st_mtime < 600:
+            return {"ok": True, "changed": False, "version": local, "note": "another update is running"}
+        lock.touch()
+    state_path = data_dir / "client-update.json"
+    try:
+        tag = f"v{str(version).lstrip('vV')}" if version else None
+        res = install_client(HERE, tag, policy=client_prefs(data_dir)["verify"])
+        state = {**(read_json(state_path, {}) or {}), "installed": res["version"], "at": time.time(),
+                 "ok": True, "error": None}
+        write_json(state_path, state)
+        # the profile step (the mod for profiles wired before it existed) runs the new code
+        subprocess.run([sys.executable, str(HERE / "connect.py"), "--data-dir", str(data_dir), "refresh"],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=300,
+                       creationflags=0x08000000 if IS_WIN else 0)
+        return res
+    except ConnectError as e:
+        write_json(state_path, {**(read_json(state_path, {}) or {}), "at": time.time(), "ok": False,
+                                "error": str(e)[:300]})
+        raise
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def main(argv=None):
@@ -744,6 +966,12 @@ def main(argv=None):
 
     sub.add_parser("list")
     sub.add_parser("refresh", help="add what newer versions wire (the mod) to profiles wired earlier")
+    su = sub.add_parser("self-update", help="get a release's client files from GitHub, verified")
+    su.add_argument("--version", help="the version to install (default: the latest release)")
+    su.add_argument("--force", action="store_true")
+    up = sub.add_parser("updates", help="how this computer follows its server's version")
+    up.add_argument("mode", choices=("auto", "manual", "show"))
+    up.add_argument("--verify", choices=("auto", "strict"))
     args = ap.parse_args(argv)
 
     try:
@@ -757,6 +985,13 @@ def main(argv=None):
             res = move(args.old, args.new, args.data_dir)
         elif args.cmd == "refresh":
             res = refresh(args.data_dir)
+        elif args.cmd == "self-update":
+            res = self_update(args.data_dir, args.version, args.force)
+        elif args.cmd == "updates":
+            d = expand(args.data_dir) if args.data_dir else default_data_dir()
+            res = {"ok": True, **(client_prefs(d) if args.mode == "show" and not args.verify
+                                  else set_client_prefs(d, None if args.mode == "show" else args.mode,
+                                                        args.verify))}
         else:
             dd = expand(args.data_dir) if args.data_dir else default_data_dir()
             res = {"ok": True, "profiles": load_profiles(dd)}
@@ -791,6 +1026,15 @@ def main(argv=None):
         print("Updated: " + (", ".join(res["updated"]) or "nothing to do"))
         for n in res["notes"]:
             print(f"  note: {n}")
+    elif args.cmd == "self-update":
+        if res.get("changed"):
+            ev = res["evidence"]
+            print(f"Updated to {res['version']} (was {res.get('previous') or 'unknown'}): app.zip matched "
+                  f"GitHub's SHA-256 and was built by the release workflow; {ev.get('signature')}.")
+        else:
+            print(f"Already at {res['version']}." + (f" ({res['note']})" if res.get("note") else ""))
+    elif args.cmd == "updates":
+        print(f"Updates: {res['updates']} (verification: {res['verify']})")
     else:
         for p in res["profiles"]:
             print(f"{p.get('account') or '(default)':<16} {p.get('claudeDir')}  -> {p.get('server')}")

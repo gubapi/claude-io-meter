@@ -20,8 +20,10 @@
 
     More accounts are added from the dashboard (Accounts button), with no restart.
     For another computer the dashboard gives a one-line command that runs this
-    script in "connect" mode (-ServerUrl/-Token): it installs only Python and the
-    status line there, then connects that computer's Claude Code profile.
+    script in "connect" mode (-ServerUrl/-Token): it installs only Python, the status
+    line and the mod there, from the GitHub release matching the server's version
+    (verified like any install; never from the server), then connects that computer's
+    Claude Code profile. The server only receives data and says which version it runs.
 
     Versions: installs the latest GitHub Release (or -Ref vX.Y.Z for a specific
     one). The release's app.zip is verified before anything is unpacked: its SHA-256
@@ -303,12 +305,6 @@ function Install-ClaudeIoMeter {
     try {
         if ($ConnectMode -and $hasServer) {
             Step 1 "App already installed here; using it"
-        } elseif ($ConnectMode) {
-            Step 1 "Getting the status line from $ServerUrl"
-            foreach ($f in 'statusline.py', 'connect.py', 'VERSION') { Get-Url "$ServerUrl/dist/$f" (Join-Path $AppDir $f) }
-            foreach ($f in 'uninstall.ps1', 'install.ps1') {
-                try { Get-Url "$ServerUrl/dist/$f" (Join-Path $Root $f) } catch { Warn "couldn't fetch $f from the server" }
-            }
         } else {
             if ($SourceDir) {
                 Step 1 "Getting the app"
@@ -326,7 +322,12 @@ function Install-ClaudeIoMeter {
                 $rel = $null
                 try {
                     if ($Ref) { $rel = Get-Json "$GhApi/repos/$Repo/releases/tags/$Ref" }
-                    else { $rel = Get-Json "$GhApi/repos/$Repo/releases/latest" }
+                    if (-not $rel -and $Ref -and $ConnectMode) {
+                        # the server's version was never published (a development build): the latest release
+                        Warn "$Ref isn't a published release; using the latest one"
+                        $Ref = $null
+                    }
+                    if (-not $Ref) { $rel = Get-Json "$GhApi/repos/$Repo/releases/latest" }
                 } catch { throw "Couldn't reach GitHub to find the release ($($_.Exception.Message)). Nothing was changed; try again later." }
                 if (-not $rel) {
                     throw $(if ($Ref) { "There's no release $Ref in $Repo. Nothing was changed." }
@@ -346,17 +347,42 @@ function Install-ClaudeIoMeter {
                 $src = (Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Directory | Select-Object -First 1).FullName
                 Write-Utf8NoBom (Join-Path $src 'app\RELEASE.json') ($evidence | ConvertTo-Json)
             }
-            foreach ($f in 'app\server.py', 'app\statusline.py', 'app\connect.py', 'app\dashboard.html', 'app\VERSION', 'install\uninstall.ps1') {
-                if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "Source is missing $f" }
+            if ($ConnectMode) {
+                # this computer only runs the status line and the mod; the server is elsewhere
+                $clientFiles = 'statusline.py', 'connect.py', 'verify.py', 'VERSION',
+                               'mod\.claude-plugin\marketplace.json', 'mod\io-meter\.claude-plugin\plugin.json',
+                               'mod\io-meter\hooks\hooks.json', 'mod\io-meter\hooks\register.js'
+                foreach ($f in $clientFiles) { if (-not (Test-Path -LiteralPath (Join-Path $src "app\$f"))) { throw "Source is missing app\$f" } }
+                $backup = Join-Path $Root 'app.previous-client'
+                if (Test-Path -LiteralPath (Join-Path $AppDir 'connect.py')) {
+                    Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+                    Copy-Item -LiteralPath $AppDir -Destination $backup -Recurse -Force
+                }
+                foreach ($f in $clientFiles + @('RELEASE.json')) {
+                    $from = Join-Path $src "app\$f"
+                    if (-not (Test-Path -LiteralPath $from)) { Remove-Item -LiteralPath (Join-Path $AppDir $f) -Force -ErrorAction SilentlyContinue; continue }
+                    $to = Join-Path $AppDir $f
+                    New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
+                    Copy-Item -LiteralPath $from -Destination $to -Force
+                }
+                foreach ($f in 'uninstall.ps1', 'install.ps1') {
+                    $from = Join-Path $src "install\$f"
+                    if (Test-Path -LiteralPath $from) { Copy-Item -LiteralPath $from -Destination (Join-Path $Root $f) -Force }
+                }
+                Info "client only: data goes to $ServerUrl"
+            } else {
+                foreach ($f in 'app\server.py', 'app\statusline.py', 'app\connect.py', 'app\dashboard.html', 'app\VERSION', 'install\uninstall.ps1') {
+                    if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "Source is missing $f" }
+                }
+                Stop-IoMeterServer
+                # evidence goes with the files it describes: none from an unverified source
+                if (-not (Test-Path -LiteralPath (Join-Path $src 'app\RELEASE.json'))) {
+                    Remove-Item -LiteralPath (Join-Path $AppDir 'RELEASE.json') -Force -ErrorAction SilentlyContinue
+                }
+                Copy-Item -Path (Join-Path $src 'app\*') -Destination $AppDir -Recurse -Force
+                Copy-Item -LiteralPath (Join-Path $src 'install\uninstall.ps1') -Destination (Join-Path $Root 'uninstall.ps1') -Force
+                Copy-Item -LiteralPath (Join-Path $src 'install\install.ps1') -Destination (Join-Path $Root 'install.ps1') -Force -ErrorAction SilentlyContinue
             }
-            Stop-IoMeterServer
-            # evidence goes with the files it describes: none from an unverified source
-            if (-not (Test-Path -LiteralPath (Join-Path $src 'app\RELEASE.json'))) {
-                Remove-Item -LiteralPath (Join-Path $AppDir 'RELEASE.json') -Force -ErrorAction SilentlyContinue
-            }
-            Copy-Item -Path (Join-Path $src 'app\*') -Destination $AppDir -Recurse -Force
-            Copy-Item -LiteralPath (Join-Path $src 'install\uninstall.ps1') -Destination (Join-Path $Root 'uninstall.ps1') -Force
-            Copy-Item -LiteralPath (Join-Path $src 'install\install.ps1') -Destination (Join-Path $Root 'install.ps1') -Force -ErrorAction SilentlyContinue
         }
         $Version = (Get-Content -LiteralPath (Join-Path $AppDir 'VERSION') -TotalCount 1).Trim()
         Info "version $Version"

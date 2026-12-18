@@ -169,7 +169,9 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(lines[0], f"{self.home / '.claude-x'}|plugin list")
         self.assertEqual(lines[1], "|plugin list")  # the default profile: no CLAUDE_CONFIG_DIR
 
-    def test_ensure_mod_fetches_from_the_server(self):
+    def test_mod_files_never_come_from_the_server(self):
+        # replaces test_ensure_mod_fetches_from_the_server (H3): a missing mod is reported,
+        # not completed from the server, and wiring still works without it
         import shutil
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,29 +182,31 @@ class ConnectTest(unittest.TestCase):
                 pass
 
             def do_GET(self):
-                name = self.path[len("/dist/"):]
-                served.append(name)
-                body = (ROOT / "app" / name).read_bytes()
+                served.append(self.path)
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", "2")
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(b"{}")
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             here = Path(self.tmp.name) / "client-app"
             here.mkdir()
-            shutil.copy(ROOT / "app" / "connect.py", here)
+            for f in ("connect.py", "statusline.py"):
+                shutil.copy(ROOT / "app" / f, here)
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
             with mock.patch.object(connect, "HERE", here), \
                     mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
-                d = connect.ensure_mod(f"http://127.0.0.1:{srv.server_address[1]}")
-                self.assertEqual(d, here / "mod")
-                self.assertEqual(sorted(served), sorted(connect.MOD_FILES))
-                self.assertEqual((here / "mod/io-meter/hooks/register.js").read_bytes(),
-                                 (ROOT / "app/mod/io-meter/hooks/register.js").read_bytes())
-                served.clear()
-                connect.ensure_mod("http://127.0.0.1:1")  # all there: nothing fetched
-                self.assertEqual(served, [])
+                with self.assertRaises(connect.ConnectError) as cm:
+                    connect.ensure_mod(url)
+                self.assertIn("run the setup again", str(cm.exception))
+                res = connect.wire(url, "k", config_dir=self.home / ".claude", data_dir=self.data,
+                                   statusline=here / "statusline.py")
+            self.assertIsNone(res["mod"])
+            self.assertTrue(any("mod" in w for w in res["warnings"]))
+            self.assertIn("statusLine", self.settings())
+            self.assertEqual(served, [])
+            self.assertFalse((here / "mod").exists())
         finally:
             srv.shutdown()
             srv.server_close()

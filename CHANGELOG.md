@@ -35,6 +35,18 @@ Each section becomes that release's notes on GitHub.
   the new version has started and read the database.
 - The update that brings verification is still downloaded by the old updater. To verify
   it as well, run the install line instead of *Update now*.
+- Computers connected to your server no longer take code from it. Before, a status line
+  on another computer replaced its own scripts and the mod's files with whatever the
+  server offered at `/dist` whenever the server reported another version. Now the server
+  only says which version it runs; the status line starts `connect.py self-update` in a
+  separate process (at most every 6 hours), which gets that release from GitHub,
+  verifies it like the server's own updates, and swaps in the client files all at once,
+  keeping the previous ones in `app.previous-client`. `connect.py updates manual` turns
+  that into a notice in the status line. The dashboard's connect commands now carry only
+  configuration (server, sending key, account); the files come from the verified
+  release, and the mod is never completed from a server.
+- Computers set up by v0.6.1 and earlier make one last copy from the server's `/dist`
+  (kept, with `verify.py` added, for that transition) and update from GitHub after that.
 
 **Fixes**
 - Reconnecting a profile with `--no-telemetry` (or the installer's `-NoTelemetryConfig`)

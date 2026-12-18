@@ -431,6 +431,57 @@ jobs:
           $tray = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*claude-io-meter*tray.ps1*' }
           if ($tray) { throw 'tray icon still running' }
 
+      - name: Connect mode (another computer gets the client from a verified release)
+        shell: powershell
+        run: |
+          trap { Write-Host "::error title=connect mode::$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; break }
+          $root = Join-Path $env:LOCALAPPDATA 'Programs\claude-io-meter'
+          $app = Join-Path $root 'app'
+          $version = (Get-Content .\app\VERSION -Raw).Trim()
+          $fakeLog = Join-Path $env:RUNNER_TEMP 'fake-client-release.log'
+          function Start-Fake($v) {
+            $p = Start-Process -FilePath python -ArgumentList @("`"$PWD\tools\fake_release.py`"", '--port', '8899', '--version', $v) -NoNewWindow -PassThru -RedirectStandardOutput $fakeLog
+            for ($i = 0; $i -lt 30; $i++) { Start-Sleep 1; try { $null = Invoke-RestMethod http://127.0.0.1:8899/api/repos/gubapi/claude-io-meter/releases/latest; return $p } catch { } }
+            throw "fake release $v did not start"
+          }
+          $fake = Start-Fake $version
+          $env:IOMETER_UPDATE_API = 'http://127.0.0.1:8899/api'
+          $env:IOMETER_GH = 'none'
+          $clientDir = Join-Path $env:RUNNER_TEMP 'claude-client'
+          # what the dashboard's Windows connect command runs (server and key are config only)
+          & .\install\install.ps1 -ServerUrl 'http://127.0.0.1:8787' -Token 'ci-client-key' -Account lab -Ref "v$version" -ClaudeConfigDir $clientDir -NoLauncher
+          if ($global:IoMeterInstallFailed) { throw "connect mode: $global:IoMeterInstallError" }
+          foreach ($f in 'statusline.py', 'connect.py', 'verify.py', 'VERSION', 'mod\io-meter\hooks\register.js') {
+            if (-not (Test-Path (Join-Path $app $f))) { throw "the client is missing $f" }
+          }
+          if (Test-Path (Join-Path $app 'server.py')) { throw 'a client computer got the server' }
+          $ev = Get-Content (Join-Path $app 'RELEASE.json') -Raw | ConvertFrom-Json
+          if ($ev.tag -ne "v$version") { throw "no evidence for the client: $($ev | ConvertTo-Json -Compress)" }
+          $s = Get-Content (Join-Path $clientDir 'settings.json') -Raw | ConvertFrom-Json
+          if ($s.statusLine.command -notlike '*statusline.py*') { throw 'the client profile has no status line' }
+          if ($s.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT -ne 'http://127.0.0.1:8787/v1/logs') { throw 'telemetry does not go to the server' }
+          $c = Get-Content (Join-Path $root 'data\clients\lab.json') -Raw | ConvertFrom-Json
+          if ($c.url -ne 'http://127.0.0.1:8787' -or $c.token -ne 'ci-client-key') { throw 'client config is wrong' }
+          'connect mode installed a verified client'
+
+          # the client follows a newer server from GitHub, verified, never from the server
+          Stop-Process -Id $fake.Id -Force; Start-Sleep 1
+          $fake = Start-Fake '9.9.9'
+          $out = & (Join-Path $root 'python\python.exe') (Join-Path $app 'connect.py') self-update --version 9.9.9 2>&1 | Out-String
+          "self-update: $out"
+          if ((Get-Content (Join-Path $app 'VERSION') -Raw).Trim() -ne '9.9.9') { throw "client self-update did not land: $out" }
+          if ((Get-Content (Join-Path $root 'app.previous-client\VERSION') -Raw).Trim() -ne $version) { throw 'no way back to the previous client' }
+          if ((Get-Content $fakeLog -Raw) -match '/dist/') { throw 'something asked for code from a server' }
+          Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue
+
+          # and Settings > Apps removes it again
+          $cmd = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\claude-io-meter').QuietUninstallString
+          Start-Process -Wait -FilePath powershell.exe -ArgumentList (($cmd -replace '^powershell\.exe ', '') + ' -PurgeData')
+          Start-Sleep 3
+          if (Test-Path $root) { throw 'client install folder left behind' }
+          $s = Get-Content (Join-Path $clientDir 'settings.json') -Raw | ConvertFrom-Json
+          if ($s.PSObject.Properties['statusLine']) { throw 'client status line left behind' }
+
       - name: Logs
         if: always()
         shell: powershell

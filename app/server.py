@@ -34,6 +34,7 @@ Stdlib only. Python 3.9+.
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import gzip
 import io
@@ -87,9 +88,14 @@ STATIC = {  # path -> (file, content type)
     "/favicon.ico": ("static/icon-192.png", "image/png"),
 }
 MAX_RESTORE = 1024 * 1024 * 1024
+# Only for computers connected by v0.6.1 and earlier: their status line still copies
+# these to follow the server's version. Copying them once brings verify.py and the new
+# client, which from then on gets its updates from GitHub, verified, and never from
+# here. New connect commands don't use /dist. To be removed in a later release.
 DIST_FILES = {
     "statusline.py": [HERE / "statusline.py"],
     "connect.py": [HERE / "connect.py"],
+    "verify.py": [HERE / "verify.py"],
     "VERSION": [HERE / "VERSION"],
     "install.ps1": [HERE.parent / "install" / "install.ps1", HERE.parent / "install.ps1"],
     "uninstall.ps1": [HERE.parent / "install" / "uninstall.ps1", HERE.parent / "uninstall.ps1"],
@@ -1306,31 +1312,55 @@ class Handler(BaseHTTPRequestHandler):
             self._send(410, b"echo 'This connect link has expired. Make a new one in the dashboard (Accounts).'\n",
                        "text/plain; charset=utf-8")
             return
+        # The script carries configuration only (server, key, account, folder). The code
+        # comes from the GitHub release matching this server's version, verified before it
+        # is unpacked; the latest release if this version was never published.
         base, tok, acct = info["base"], info["token"], info["account"]
         cfg, launcher = info.get("config_dir"), info.get("launcher")
+        tag = f"v{VERSION}"
         if ext == "ps1":
             q = lambda s: "'" + str(s).replace("'", "''") + "'"
             extra = (f" -ClaudeConfigDir {q(cfg)}" if cfg else "") + (" -NoLauncher" if launcher is False else "")
             body = (
-                f"# claude-io-meter: connect this computer as {q(acct)}\n"
+                f"# claude-io-meter: connect this computer as {q(acct)} to {q(base)}\n"
+                "# The installer comes from the GitHub release and verifies the app before using it.\n"
                 "$ErrorActionPreference = 'Stop'\n"
-                f"$u = {q(base)}\n"
-                "try { $s = Invoke-RestMethod -UseBasicParsing \"$u/dist/install.ps1\" }\n"
-                f"catch {{ $s = Invoke-RestMethod -UseBasicParsing {q(INSTALLER_URL)} }}\n"
-                f"& ([scriptblock]::Create($s)) -ServerUrl $u -Token {q(tok)} -Account {q(acct)}{extra}\n"
+                f"$s = Invoke-RestMethod -UseBasicParsing {q(INSTALLER_URL)}\n"
+                f"& ([scriptblock]::Create($s)) -ServerUrl {q(base)} -Token {q(tok)} -Account {q(acct)} -Ref {q(tag)}{extra}\n"
             )
         else:
             q = shlex.quote
             extra = (f" --config-dir {q(cfg)}" if cfg else "") + (" --no-launcher" if launcher is False else "")
+            # the setup code below (verify.py and connect.py, as this server has them) only
+            # fetches and checks the release; nothing it installs comes from this server
+            payload = {n: base64.b64encode((HERE / n).read_bytes()).decode() for n in ("verify.py", "connect.py")}
+            boot = (
+                "import base64, json, sys, types\n"
+                "from pathlib import Path\n"
+                f"SRC = {json.dumps(payload)}\n"
+                "app = Path(sys.argv[1])\n"
+                "for name in ('verify', 'connect'):\n"
+                "    m = types.ModuleType(name)\n"
+                "    m.__file__ = str(app / (name + '.py'))\n"
+                "    sys.modules[name] = m\n"
+                "    exec(compile(base64.b64decode(SRC[name + '.py']), name + '.py', 'exec'), m.__dict__)\n"
+                "connect = sys.modules['connect']\n"
+                "try:\n"
+                "    res = connect.install_client(app, sys.argv[2], fallback_latest=True)\n"
+                "except connect.ConnectError as e:\n"
+                "    sys.exit('claude-io-meter: ' + str(e))\n"
+                "print('Installed the client ' + res['version'] + ' from GitHub (verified: ' + res['evidence']['signature'] + ')')\n"
+            )
             body = (
                 "#!/bin/sh\n"
-                f"# claude-io-meter: connect this computer as {q(acct)}\n"
+                f"# claude-io-meter: connect this computer as {q(acct)} to {q(base)}\n"
+                "# Gets the client from the GitHub release and verifies it before using it.\n"
                 "set -eu\n"
                 f"U={q(base)}\n"
                 "command -v python3 >/dev/null 2>&1 || { echo 'claude-io-meter needs python3; install it and run this again.'; exit 1; }\n"
                 'D="${XDG_DATA_HOME:-$HOME/.local/share}/claude-io-meter/app"\n'
                 'mkdir -p "$D"\n'
-                'for f in statusline.py connect.py VERSION; do curl -fsSL "$U/dist/$f" -o "$D/$f"; done\n'
+                f"python3 - \"$D\" {q(tag)} <<'IOMETER_SETUP'\n{boot}IOMETER_SETUP\n"
                 f'python3 "$D/connect.py" wire --server "$U" --token {q(tok)} --account {q(acct)}{extra}\n'
             )
         self._send(200, body.encode(), "text/plain; charset=utf-8")

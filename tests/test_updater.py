@@ -7,7 +7,6 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -15,7 +14,7 @@ import time
 import unittest
 import zipfile
 from unittest import mock
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -507,60 +506,8 @@ class UpdaterTest(unittest.TestCase):
             srv.store.db.close()
 
 
-class FollowServerTest(unittest.TestCase):
-    """A status line on another computer picks up its server's version."""
-
-    def test_statusline_follows_server_version(self):
-        new_sl = (ROOT / "app" / "statusline.py").read_text(encoding="utf-8") + "\n# v9\n"
-        files = {"statusline.py": new_sl, "connect.py": (ROOT / "app" / "connect.py").read_text(encoding="utf-8"),
-                 "VERSION": "9.9.9\n"}
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                self.send_response(200)
-                self.send_header("X-IOMeter-Version", "9.9.9")
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
-
-            def do_GET(self):
-                name = self.path.split("/dist/", 1)[1]
-                if name.startswith("mod/"):
-                    body = (ROOT / "app" / name).read_bytes()
-                else:
-                    body = files.get(name, "").encode()
-                self.send_response(200 if body else 404)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            # the status line starts `connect.py refresh` in the background, which can still
-            # hold its file open on Windows when the folder is removed
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-                app = Path(tmp) / "app"
-                app.mkdir()
-                shutil.copy(ROOT / "app" / "statusline.py", app / "statusline.py")
-                (app / "VERSION").write_text("0.3.0\n")
-                env = {**os.environ, "NO_COLOR": "1", "IOMETER_TIMEOUT": "3",
-                       "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
-                url = f"http://127.0.0.1:{srv.server_address[1]}"
-                subprocess.run([sys.executable, str(app / "statusline.py"), "--url", url],
-                               input="{}", capture_output=True, text=True, env=env, timeout=20,
-                               encoding="utf-8")
-                self.assertEqual((app / "VERSION").read_text(encoding="utf-8").strip(), "9.9.9")
-                self.assertTrue((app / "statusline.py").read_text(encoding="utf-8").endswith("# v9\n"))
-                self.assertTrue((app / "connect.py").exists())
-                self.assertTrue((app / "mod" / "io-meter" / "hooks" / "register.js").exists())
-        finally:
-            srv.shutdown()
-            srv.server_close()
+# FollowServerTest (the status line copying code from its server) is replaced by
+# tests/test_client_updates.py: since H3, code only comes from verified GitHub releases.
 
 
 if __name__ == "__main__":
