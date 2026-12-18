@@ -16,10 +16,15 @@ GitHub can't reach into your computer, so "when released" means "poll often".
 The hourly check is one conditional request (an ETag), and GitHub doesn't
 count 304 answers against its rate limit.
 
-Before an update is applied it is downloaded, unpacked into data/, and
-smoke-tested: its VERSION must match the release tag, every .py must compile,
-and a separate Python process must import the new server and open a database.
-Only then is it swapped in:
+Before an update is applied, the release's app.zip is downloaded and verified
+before anything is unpacked (verify.py): its SHA-256 must match the one GitHub
+lists for the asset, and GitHub must hold a build provenance attestation saying
+release.yml built those bytes from this repository (main or the release tag);
+with the GitHub CLI installed, or the "strict" policy, the signature is checked
+too. Only then is it unpacked into data/ and smoke-tested: its VERSION must match
+the release tag, every .py must compile, and a separate Python process must import
+the new server and open a database. The evidence is kept as app/RELEASE.json, so
+app.previous carries its own. Then it is swapped in:
 
     windows   the new install/install.ps1 runs with -Update. It stops the server,
               copies the files (data, keys and settings stay), refreshes Python if
@@ -53,6 +58,11 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
+
+try:
+    import verify
+except ImportError:  # imported as app.updater
+    from . import verify
 
 HERE = Path(__file__).resolve().parent
 MODES = {"off": None, "weekly": 7 * 86400, "release": 3600}
@@ -121,18 +131,19 @@ def _read_text(path: Path, default=""):
 
 class Updater:
     def __init__(self, app_dir=HERE, data_dir=None, restart=None, log=None,
-                 api=None, download=None, repo=None, kind=None):
+                 api=None, download=None, repo=None, kind=None, self_check=None, gh=False):
         self.app = Path(app_dir).resolve()
         self.root = self.app.parent
         self.data = Path(data_dir) if data_dir else self.root / "data"
         self.cfg_path = self.data / "config.json"
         self.state_path = self.data / "update-state.json"
         self.api = (api or os.environ.get("IOMETER_UPDATE_API") or "https://api.github.com").rstrip("/")
-        self.download = (download or os.environ.get("IOMETER_UPDATE_DOWNLOAD")
-                         or "https://codeload.github.com").rstrip("/")
+        self.download = download  # unused since releases carry a verified app.zip
         install = _read_json(self.data / "install.json", {}) or {}
         self.repo = repo or install.get("repo") or os.environ.get("IOMETER_REPO") or "gubapi/claude-io-meter"
         self._restart = restart
+        self._self_check = self_check  # after an update lands: can the new version read the data?
+        self._gh = gh  # False: look for the GitHub CLI; None: don't use it; or a path
         self._log = log or (lambda m: sys.stderr.write(f"updater: {m}\n"))
         self._lock = threading.RLock()
         self.busy = False
@@ -166,18 +177,32 @@ class Updater:
         if self.version == pending.get("version") or (
                 parse_version(self.version) and not is_newer("v" + str(pending.get("version")), self.version)):
             # landed, or a newer version was installed some other way (e.g. the install line)
-            self._save(pending=None, failed=None,
-                       last_result={"ok": True, "tag": pending.get("tag"), "version": self.version,
-                                    "at": time.time()})
+            problem = self._check_running()
+            self._save(pending=None, failed=None if not problem else pending.get("tag"),
+                       last_result={"ok": not problem, "tag": pending.get("tag"), "version": self.version,
+                                    "at": time.time(), **({"error": problem} if problem else {})})
+            if not problem:
+                self._clean_stages(everything=True)
         elif time.time() - pending.get("at", 0) > 600:
             self._save(pending=None, failed=pending.get("tag"),
                        last_result={"ok": False, "tag": pending.get("tag"), "at": time.time(),
                                     "error": "the installer didn't finish; see data/update.log"})
 
-    def _clean_stages(self):
+    def _check_running(self):
+        """None when the running version can read its data, else what went wrong."""
+        if not self._self_check:
+            return None
+        try:
+            self._self_check()
+            return None
+        except Exception as e:
+            return (f"{self.version} started but couldn't read the data ({type(e).__name__}); "
+                    "use Roll back in Updates")
+
+    def _clean_stages(self, everything=False):
         try:
             for d in self.data.glob(STAGE_PREFIX + "*"):
-                if d.is_dir() and time.time() - d.stat().st_mtime > 3600:
+                if d.is_dir() and (everything or time.time() - d.stat().st_mtime > 3600):
                     shutil.rmtree(d, ignore_errors=True)
         except OSError:
             pass
@@ -192,11 +217,30 @@ class Updater:
             return m
         return "weekly" if self.can_apply else "off"  # installs that can update do, weekly
 
-    def set_mode(self, mode: str) -> None:
-        if mode not in MODES:
+    @property
+    def verify_policy(self) -> str:
+        v = ((_read_json(self.cfg_path, {}) or {}).get("updates") or {}).get("verify")
+        return v if v in verify.POLICIES else "auto"
+
+    def evidence(self, folder=None):
+        """What was checked about the version in `folder` (app/ by default), if anything."""
+        folder = Path(folder) if folder else self.app
+        ev = _read_json(folder / "RELEASE.json", None)
+        if isinstance(ev, dict) and parse_version(str(ev.get("tag") or "")) == parse_version(
+                _read_text(folder / "VERSION")):
+            return ev
+        return None
+
+    def set_mode(self, mode: str | None = None, verify_policy: str | None = None) -> None:
+        if mode is not None and mode not in MODES:
             raise UpdateError("mode must be off, weekly or release")
+        if verify_policy is not None and verify_policy not in verify.POLICIES:
+            raise UpdateError("verify must be auto or strict")
         cfg = _read_json(self.cfg_path, {}) or {}
-        cfg.setdefault("updates", {})["mode"] = mode
+        if mode is not None:
+            cfg.setdefault("updates", {})["mode"] = mode
+        if verify_policy is not None:
+            cfg.setdefault("updates", {})["verify"] = verify_policy
         _write_json(self.cfg_path, cfg)
 
     def state(self) -> dict:
@@ -227,6 +271,9 @@ class Updater:
             "pending": st.get("pending"), "last_result": st.get("last_result"),
             "check_error": st.get("check_error"), "skipped": st.get("skip"),
             "previous_version": self.previous_version(),
+            "verify": self.verify_policy, "evidence": self.evidence(),
+            "previous_evidence": self.evidence(self.root / "app.previous")
+            if self.previous_version() else None,
         }
 
     def previous_version(self):
@@ -308,14 +355,38 @@ class Updater:
             self.busy = False
         return self.status()
 
-    def _stage(self, tag: str) -> Path:
-        self.data.mkdir(parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=self.data))
+    def _release(self, tag: str) -> dict:
         ref = urllib.parse.quote(tag, safe="")
-        status, _, blob = self._get(f"{self.download}/{self.repo}/zip/refs/tags/{ref}",
-                                    accept="application/zip", timeout=120)
+        try:
+            status, _, body = self._get(f"{self.api}/repos/{self.repo}/releases/tags/{ref}")
+        except Exception as e:
+            raise UpdateError(f"couldn't reach GitHub: {e}")
+        if status != 200 or not body:
+            raise UpdateError(f"couldn't find release {tag}")
+        return json.loads(body)
+
+    def _fetch(self, url, accept="application/vnd.github+json"):
+        if not verify.safe_url(url):
+            raise UpdateError("refusing a download that isn't over HTTPS")
+        return self._get(url, accept=accept, timeout=120)
+
+    def _stage(self, tag: str) -> Path:
+        """Download the release's app.zip, verify it, then unpack and check it."""
+        rel = self._release(tag)
+        asset = next((a for a in rel.get("assets") or [] if a.get("name") == "app.zip"), None)
+        if not asset:
+            raise UpdateError(f"release {tag} has no app.zip package to verify (releases before "
+                              "verified packages need the install line)")
+        status, _, blob = self._fetch(asset.get("browser_download_url") or "", "application/octet-stream")
         if status != 200 or not blob:
             raise UpdateError(f"couldn't download {tag}")
+        try:  # nothing is unpacked, imported or run before this passes
+            evidence = verify.verify_asset(blob, asset, self.repo, tag, self.api,
+                                           lambda u: self._fetch(u), self.verify_policy, gh=self._gh)
+        except verify.VerifyError as e:
+            raise UpdateError(f"{tag} failed verification: {e}")
+        self.data.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=self.data))
         try:
             with zipfile.ZipFile(io.BytesIO(blob)) as z:
                 for name in z.namelist():  # refuse paths that escape the stage folder
@@ -335,6 +406,8 @@ class Updater:
         if parse_version(inside) != parse_version(tag):
             # installing it would leave us "behind" the tag and retry forever
             raise UpdateError(f"release {tag} contains app/VERSION {inside or '(empty)'}")
+        evidence.update({"checked_at": time.time(), "by": "updater"})
+        _write_json(top / "app" / "RELEASE.json", evidence)
         return top
 
     def _python(self) -> str:

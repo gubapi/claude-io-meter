@@ -20,6 +20,21 @@ Each section becomes that release's notes on GitHub.
 - A sending key without an account can no longer write into, or get the limit forecast
   of, an account that has a key of its own.
 - Accounts → *View link* makes a read-only link for one account; it can be turned off.
+- Installs and updates are verified before anything is unpacked or run. Releases now
+  carry `app.zip` and `install.ps1`, built from the commit the tests passed on
+  (reproducibly, by `tools/package.py`) and attested with signed build provenance. The
+  installer and the updater check that the download matches the SHA-256 GitHub lists
+  and that GitHub holds an attestation from this repository's release workflow (main or
+  the release tag); with the GitHub CLI installed they also check its signature, and
+  `-Verify strict` / *Updates → Verification → Strict* requires that. A failed check
+  changes nothing. Before, the updater unpacked and imported a tag archive after only
+  checking its layout, and the installer fell back to `main` when it couldn't find a
+  release; now it stops instead (`-Ref <branch>` is an explicit, unverified development
+  install). What was checked is kept with each version (`app/RELEASE.json`), so the
+  previous version keeps its own, and an update's temporary files are removed only once
+  the new version has started and read the database.
+- The update that brings verification is still downloaded by the old updater. To verify
+  it as well, run the install line instead of *Update now*.
 
 **Fixes**
 - Reconnecting a profile with `--no-telemetry` (or the installer's `-NoTelemetryConfig`)

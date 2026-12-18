@@ -23,10 +23,18 @@
     script in "connect" mode (-ServerUrl/-Token): it installs only Python and the
     status line there, then connects that computer's Claude Code profile.
 
-    Versions: installs the latest GitHub Release (or -Ref <branch|tag> for a
-    specific one). The server then checks weekly for a newer release and installs
-    it; change that in the dashboard, or pass -AutoUpdate release|weekly|off. The
-    updater re-runs this script with -Update from a downloaded, tested copy.
+    Versions: installs the latest GitHub Release (or -Ref vX.Y.Z for a specific
+    one). The release's app.zip is verified before anything is unpacked: its SHA-256
+    must match the one GitHub lists, and GitHub must hold a build attestation saying
+    the release workflow built it from this repository. With the GitHub CLI (gh)
+    installed the signature is checked too; -Verify strict requires that. If no
+    release can be found, nothing is installed. -Ref <branch> installs unverified
+    source, for development only. The server then checks weekly for a newer release
+    and installs it (verified the same way); change that in the dashboard, or pass
+    -AutoUpdate release|weekly|off.
+
+    To check this script itself before running it, download install.ps1 from the
+    release and run: gh attestation verify install.ps1 -R gubapi/claude-io-meter
 
     When piping to iex you can't pass parameters, so each one also reads an
     environment variable (IOMETER_ACCOUNT, IOMETER_CLAUDE_DIR, IOMETER_PORT, ...).
@@ -45,6 +53,7 @@ param(
     [switch]$NoMod = ($env:IOMETER_NO_MOD -eq '1'),
     [switch]$SkipClaudeConfig = ($env:IOMETER_SKIP_CLAUDE -eq '1'),
     [string]$AutoUpdate = $env:IOMETER_AUTO_UPDATE,
+    [string]$Verify = $(if ($env:IOMETER_VERIFY) { $env:IOMETER_VERIFY } else { '' }),
     [switch]$Update
 )
 
@@ -133,6 +142,136 @@ function Install-ClaudeIoMeter {
         try { $wc.DownloadFile($url, $outFile) } finally { $wc.Dispose() }
     }
 
+    # ------------------------------------------------------------------ verified releases
+    # Same checks as app/verify.py: nothing from a release is unpacked or run before
+    # its SHA-256 matches GitHub's listing and its build attestation names this
+    # repository's release workflow (and, with gh, its signature checks out).
+    $GhApi = $(if ($env:IOMETER_UPDATE_API) { $env:IOMETER_UPDATE_API.TrimEnd('/') } else { 'https://api.github.com' })
+    $ReleaseWorkflow = '.github/workflows/release.yml'
+
+    function Test-SafeUrl($url) {
+        return ($url -match '^https://') -or ($url -match '^http://(127\.0\.0\.1|localhost|\[::1\])[:/]')
+    }
+
+    function Get-Bytes($url) {
+        if (-not (Test-SafeUrl $url)) { throw "refusing a download that isn't over HTTPS: $url" }
+        $wc = New-Object Net.WebClient
+        $wc.Headers['User-Agent'] = 'claude-io-meter-installer'
+        $wc.Headers['Accept'] = 'application/vnd.github+json'
+        if ($env:GITHUB_TOKEN -and $url -like "$GhApi/*") { $wc.Headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+        if ($url -match '^https?://(127\.0\.0\.1|localhost|\[::1\])') { $wc.Proxy = $null }
+        try { return , $wc.DownloadData($url) }
+        catch [Net.WebException] {
+            $r = $_.Exception.Response
+            if ($r -and [int]$r.StatusCode -eq 404) { return $null }
+            throw
+        } finally { $wc.Dispose() }
+    }
+
+    function Get-Json($url) {
+        $b = Get-Bytes $url
+        if ($null -eq $b) { return $null }
+        return ([Text.Encoding]::UTF8.GetString($b) | ConvertFrom-Json)
+    }
+
+    function ConvertFrom-Snappy([byte[]]$d) {
+        # raw snappy, the encoding of GitHub's .json.sn attestation bundles
+        $pos = 0; $n = 0; $shift = 0
+        do { $b = $d[$pos]; $pos++; $n = $n -bor (($b -band 0x7F) -shl $shift); $shift += 7 } while (($b -band 0x80) -and $shift -le 35)
+        $out = New-Object 'System.Collections.Generic.List[byte]' $n
+        while ($pos -lt $d.Length) {
+            $tag = $d[$pos]; $pos++
+            $kind = $tag -band 3
+            if ($kind -eq 0) {
+                $len = $tag -shr 2
+                if ($len -ge 60) { $extra = $len - 59; $len = 0; for ($i = 0; $i -lt $extra; $i++) { $len = $len -bor ([int]$d[$pos + $i] -shl (8 * $i)) }; $pos += $extra }
+                $len++
+                if ($pos + $len -gt $d.Length) { throw 'attestation bundle is truncated' }
+                for ($i = 0; $i -lt $len; $i++) { $out.Add($d[$pos + $i]) }
+                $pos += $len; continue
+            }
+            if ($kind -eq 1) { $len = (($tag -shr 2) -band 7) + 4; $off = (($tag -shr 5) -shl 8) -bor $d[$pos]; $pos += 1 }
+            elseif ($kind -eq 2) { $len = ($tag -shr 2) + 1; $off = [int]$d[$pos] -bor ([int]$d[$pos + 1] -shl 8); $pos += 2 }
+            else { $len = ($tag -shr 2) + 1; $off = [BitConverter]::ToInt32($d, $pos); $pos += 4 }
+            if ($off -le 0 -or $off -gt $out.Count) { throw 'attestation bundle is corrupt' }
+            for ($i = 0; $i -lt $len; $i++) { $out.Add($out[$out.Count - $off]) }
+        }
+        if ($out.Count -ne $n) { throw 'attestation bundle is corrupt' }
+        return , $out.ToArray()
+    }
+
+    function Test-Statement($st, $hex, $name, $tag) {
+        # returns $null when the statement fits this asset, else why not
+        if ($st.predicateType -ne 'https://slsa.dev/provenance/v1') { return 'not a build provenance attestation' }
+        $match = @($st.subject | Where-Object { $_.digest.sha256 -eq $hex -and (("$($_.name)" -split '/')[-1]) -ceq $name })
+        if (-not $match) { return 'the attestation is for different bytes' }
+        $wf = $st.predicate.buildDefinition.externalParameters.workflow
+        if ("$($wf.repository)".TrimEnd('/') -ne "https://github.com/$Repo") { return "built from another repository ($($wf.repository))" }
+        if ($wf.path -cne $ReleaseWorkflow) { return "built by another workflow ($($wf.path))" }
+        if ($wf.ref -cne 'refs/heads/main' -and $wf.ref -cne "refs/tags/$tag") { return "built from $($wf.ref), not main or $tag" }
+        return $null
+    }
+
+    function Test-ReleaseAsset([string]$File, $Asset, [string]$Tag) {
+        $name = $Asset.name
+        if ("$($Asset.digest)" -notmatch '^sha256:([0-9a-f]{64})$') { throw "The release doesn't list a SHA-256 for $name, so it can't be verified." }
+        $want = $Matches[1]
+        $hex = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant()
+        if ($hex -ne $want) { throw "$name doesn't match the SHA-256 GitHub lists for it; nothing was installed." }
+        $att = Get-Json "$GhApi/repos/$Repo/attestations/sha256:$hex"
+        if (-not $att -or -not $att.attestations) { throw "GitHub has no build attestation for this $name; nothing was installed." }
+        $chosen = $null; $why = 'none could be read'; $commit = $null; $ref = $null
+        foreach ($a in @($att.attestations)) {
+            $bundle = Get-Prop $a 'bundle'
+            if (-not $bundle -and (Get-Prop $a 'bundle_url') -and (Test-SafeUrl $a.bundle_url)) {
+                try {
+                    $raw = Get-Bytes $a.bundle_url
+                    if ($raw -and $raw[0] -ne 123) { $raw = ConvertFrom-Snappy $raw }   # 123 = '{'
+                    if ($raw) { $bundle = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json }
+                } catch { $why = "a bundle couldn't be read" }
+            }
+            if (-not $bundle) { continue }
+            $dsse = $bundle.dsseEnvelope
+            if ($dsse.payloadType -ne 'application/vnd.in-toto+json' -or -not $dsse.signatures) { $why = 'not a signed in-toto statement'; continue }
+            try { $st = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($dsse.payload)) | ConvertFrom-Json }
+            catch { $why = "a statement couldn't be read"; continue }
+            $problem = Test-Statement $st $hex $name $Tag
+            if ($problem) { $why = $problem; continue }
+            $chosen = $bundle
+            $ref = $st.predicate.buildDefinition.externalParameters.workflow.ref
+            $commit = @($st.predicate.buildDefinition.resolvedDependencies | ForEach-Object { $_.digest.gitCommit } | Where-Object { $_ })[0]
+            break
+        }
+        if (-not $chosen) { throw "No attestation for this $name came from $Repo's release workflow ($why); nothing was installed." }
+        $signature = 'not checked (gh not available)'
+        $gh = $null
+        if ($env:IOMETER_GH -ne 'none') {
+            if ($env:IOMETER_GH -and (Test-Path -LiteralPath $env:IOMETER_GH)) { $gh = $env:IOMETER_GH }
+            elseif (-not $env:IOMETER_GH) { $gh = (Get-Command gh -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+        }
+        if ($gh) {
+            $bundleFile = "$File.bundle.json"
+            Write-Utf8NoBom $bundleFile ($chosen | ConvertTo-Json -Depth 30 -Compress)
+            $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $out = & $gh attestation verify $File --repo $Repo --signer-workflow "$Repo/$ReleaseWorkflow" --bundle $bundleFile 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $eap
+            Remove-Item -LiteralPath $bundleFile -Force -ErrorAction SilentlyContinue
+            if ($code -ne 0) {
+                $last = @($out.Trim() -split "`r?`n")[-1]
+                throw "gh attestation verify rejected ${name}: $last"
+            }
+            $signature = 'signature checked by gh'
+        } elseif ($Verify -eq 'strict') {
+            throw ("Strict verification needs the GitHub CLI (gh). To check by hand: download $name from " +
+                   "https://github.com/$Repo/releases/tag/$Tag, then run: gh attestation verify $name -R $Repo --signer-workflow $Repo/$ReleaseWorkflow")
+        }
+        return [ordered]@{ tag = $Tag; asset = $name; sha256 = $hex; commit = $commit; ref = $ref
+                           workflow = $ReleaseWorkflow; signature = $signature
+                           policy = $(if ($Verify) { $Verify } else { 'auto' }); by = 'installer'
+                           checked_at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    }
+
     # ------------------------------------------------------------------ checks
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw "This installer is for Windows. See the README for macOS/Linux." }
     $arch = $env:PROCESSOR_ARCHITECTURE
@@ -140,6 +279,7 @@ function Install-ClaudeIoMeter {
     if (-not $PyBuilds.ContainsKey($arch)) { throw "Unsupported CPU architecture: $arch (need AMD64 or ARM64)." }
     if ($AutoUpdate -eq 'push') { $AutoUpdate = 'release' }
     if ($AutoUpdate -and $AutoUpdate -notin 'release', 'weekly', 'off') { throw "-AutoUpdate must be release, weekly or off." }
+    if ($Verify -and $Verify -notin 'auto', 'strict') { throw "-Verify must be auto or strict." }
     if ($Update) { $SkipClaudeConfig = $true }
     if ($ConnectMode) {
         $ServerUrl = $ServerUrl.TrimEnd('/')
@@ -174,29 +314,46 @@ function Install-ClaudeIoMeter {
                 Step 1 "Getting the app"
                 $src = (Resolve-Path $SourceDir).Path
                 Info "from local folder $src"
-            } else {
-                $gh = @{ 'User-Agent' = 'claude-io-meter-installer' }
-                if ($env:GITHUB_TOKEN) { $gh.Authorization = "Bearer $($env:GITHUB_TOKEN)" }
-                $what = $Ref
-                if (-not $what) {   # the latest published release; main until there is one
-                    try { $what = (Invoke-RestMethod -UseBasicParsing -Headers $gh -Uri "https://api.github.com/repos/$Repo/releases/latest").tag_name }
-                    catch { Info "no release published yet; installing main" }
-                    if (-not $what) { $what = 'main' }
-                }
-                Step 1 "Getting the app ($Repo@$what)"
+            } elseif ($Ref -and $Ref -notmatch '^v\d+\.\d+\.\d+') {
+                # a branch or commit: development only, never verified, never automatic
+                Step 1 "Getting the app ($Repo@$Ref)"
+                Warn "installing unverified source from '$Ref' (development only; releases are verified)"
                 $zip = Join-Path $tmp 'src.zip'
-                if ($env:GITHUB_TOKEN) {
-                    Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri "https://api.github.com/repos/$Repo/zipball/$what" -Headers $gh
-                } else {
-                    Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri "https://github.com/$Repo/archive/$what.zip"
-                }
+                Get-Url "https://github.com/$Repo/archive/$Ref.zip" $zip
                 Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
                 $src = (Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Directory | Select-Object -First 1).FullName
+            } else {
+                $rel = $null
+                try {
+                    if ($Ref) { $rel = Get-Json "$GhApi/repos/$Repo/releases/tags/$Ref" }
+                    else { $rel = Get-Json "$GhApi/repos/$Repo/releases/latest" }
+                } catch { throw "Couldn't reach GitHub to find the release ($($_.Exception.Message)). Nothing was changed; try again later." }
+                if (-not $rel) {
+                    throw $(if ($Ref) { "There's no release $Ref in $Repo. Nothing was changed." }
+                            else { "$Repo has no published release yet. Nothing was changed (use -Ref <branch> for an unverified development install)." })
+                }
+                $tag = $rel.tag_name
+                Step 1 "Getting the app ($Repo $tag, verified)"
+                $asset = @($rel.assets | Where-Object { $_.name -ceq 'app.zip' })[0]
+                if (-not $asset) { throw "Release $tag has no app.zip package to verify. Nothing was changed." }
+                $zip = Join-Path $tmp 'app.zip'
+                $bytes = Get-Bytes $asset.browser_download_url
+                if (-not $bytes) { throw "Couldn't download $tag. Nothing was changed." }
+                [IO.File]::WriteAllBytes($zip, $bytes)
+                $evidence = Test-ReleaseAsset $zip $asset $tag
+                Info "app.zip matches the release's SHA-256 and was built by $Repo's release workflow ($($evidence.signature))"
+                Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
+                $src = (Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Directory | Select-Object -First 1).FullName
+                Write-Utf8NoBom (Join-Path $src 'app\RELEASE.json') ($evidence | ConvertTo-Json)
             }
             foreach ($f in 'app\server.py', 'app\statusline.py', 'app\connect.py', 'app\dashboard.html', 'app\VERSION', 'install\uninstall.ps1') {
                 if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "Source is missing $f" }
             }
             Stop-IoMeterServer
+            # evidence goes with the files it describes: none from an unverified source
+            if (-not (Test-Path -LiteralPath (Join-Path $src 'app\RELEASE.json'))) {
+                Remove-Item -LiteralPath (Join-Path $AppDir 'RELEASE.json') -Force -ErrorAction SilentlyContinue
+            }
             Copy-Item -Path (Join-Path $src 'app\*') -Destination $AppDir -Recurse -Force
             Copy-Item -LiteralPath (Join-Path $src 'install\uninstall.ps1') -Destination (Join-Path $Root 'uninstall.ps1') -Force
             Copy-Item -LiteralPath (Join-Path $src 'install\install.ps1') -Destination (Join-Path $Root 'install.ps1') -Force -ErrorAction SilentlyContinue
@@ -279,6 +436,10 @@ function Install-ClaudeIoMeter {
         if ($AutoUpdate) { $mode = $AutoUpdate } elseif (-not $mode) { $mode = 'weekly' }
         if ($config.updates.PSObject.Properties['mode']) { $config.updates.mode = $mode }
         else { $config.updates | Add-Member -NotePropertyName mode -NotePropertyValue $mode }
+        if ($Verify) {   # the updater checks packages the same way from now on
+            if ($config.updates.PSObject.Properties['verify']) { $config.updates.verify = $Verify }
+            else { $config.updates | Add-Member -NotePropertyName verify -NotePropertyValue $Verify }
+        }
         Write-Utf8NoBom $configPath ($config | ConvertTo-Json -Depth 5)
         Info "automatic updates: $mode"
 

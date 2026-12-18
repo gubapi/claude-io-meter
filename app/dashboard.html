@@ -675,6 +675,9 @@
       ${flash ? `<div class="${flashErr ? "warn" : "ok-line"}">${esc(flash)}</div>` : ""}
       <dl class="kv">
         <dt>Installed</dt><dd>${esc(u.version)}</dd>
+        <dt>Verified</dt><dd>${u.evidence
+            ? `<span style="color:var(--green)">yes</span> <span class="muted" title="SHA-256 ${esc(u.evidence.sha256 || "")}">built by the release workflow${u.evidence.commit ? ` from ${esc(String(u.evidence.commit).slice(0, 7))}` : ""} · ${esc(u.evidence.signature || "")}</span>`
+            : `<span class="muted">no record (installed from a folder, or before verified packages)</span>`}</dd>
         <dt>Releases from</dt><dd><a href="${esc(u.releases_url)}" target="_blank" rel="noopener" style="color:var(--lav)">${esc(u.repo)}</a></dd>
         <dt>Last checked</dt><dd>${u.last_check ? ago(u.last_check) : "never"}${u.check_error ? ` <span class="warn">${esc(u.check_error)}</span>` : ""}</dd>
         ${lr ? `<dt>Last update</dt><dd>${lr.ok
@@ -696,13 +699,23 @@
         ${modes.map(([v, label, hint]) => `
           <label class="radio"><input type="radio" name="umode" value="${v}" ${u.mode === v ? "checked" : ""} ${!u.can_apply && v !== "off" ? "disabled" : ""}>
             <span>${label}<small>${hint}</small></span></label>`).join("")}
-        <p class="muted">Only published releases are installed, never older ones. Updates keep your data, keys and settings,
-          and each one is downloaded and tested before it replaces anything. Other computers connected to this server
-          follow its version on their own.</p>
+        <p class="muted">Only published releases are installed, never older ones. Updates keep your data, keys and settings.
+          Each one is verified before anything is unpacked (its SHA-256 matches GitHub's listing and GitHub holds a build
+          attestation from this project's release workflow), then tested before it replaces anything.</p>
+      </div>
+      <div class="sect"><h4>Verification</h4>
+        <label class="radio"><input type="radio" name="uverify" value="auto" ${u.verify !== "strict" ? "checked" : ""}>
+          <span>Standard<small>Checks the SHA-256 and the build attestation; the signature too when the GitHub CLI (gh) is installed.</small></span></label>
+        <label class="radio"><input type="radio" name="uverify" value="strict" ${u.verify === "strict" ? "checked" : ""}>
+          <span>Strict<small>Also requires the signature check, so updates wait until gh is installed on this computer.</small></span></label>
       </div>
       <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
         <button class="btn" id="uCheck">Check now</button><button class="btn primary" id="uDone">Done</button></div>`;
 
+    $("mBody").querySelectorAll("input[name=uverify]").forEach(r => r.addEventListener("change", async () => {
+      try { await send("POST", "/api/admin/updates", { verify: r.value }); showUpdates("Saved."); }
+      catch (e) { showUpdates(e.message, true); }
+    }));
     $("mBody").querySelectorAll("input[name=umode]").forEach(r => r.addEventListener("change", async () => {
       try { await send("POST", "/api/admin/updates", { mode: r.value }); showUpdates("Saved."); }
       catch (e) { showUpdates(e.message, true); }

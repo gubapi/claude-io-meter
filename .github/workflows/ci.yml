@@ -299,10 +299,16 @@ jobs:
           $tok = ($acc.tokens.PSObject.Properties | Where-Object { $_.Value.admin -eq $true } | Select-Object -First 1).Name
           $AuthHeaders = @{ Authorization = "Bearer $tok" }
 
-          # a stand-in for GitHub offering v9.9.9 (this checkout, relabelled)
+          # a stand-in for GitHub: this checkout packaged as a release, with asset digests and
+          # (unsigned) attestations, so gh stays out of it (IOMETER_GH=none)
           $fakeLog = Join-Path $env:RUNNER_TEMP 'fake-release.log'
-          $fake = Start-Process -FilePath $py -ArgumentList @("`"$PWD\tools\fake_release.py`"", '--port', '8899', '--version', '9.9.9') -NoNewWindow -PassThru -RedirectStandardOutput $fakeLog
-          for ($i = 0; $i -lt 20; $i++) { Start-Sleep 1; try { $null = Invoke-RestMethod http://127.0.0.1:8899/api/repos/x/releases/latest; break } catch { } }
+          function Start-Fake($version, $how) {
+            $a = @("`"$PWD\tools\fake_release.py`"", '--port', '8899', '--version', $version) + @($how | Where-Object { $_ })
+            $p = Start-Process -FilePath $py -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput $fakeLog
+            for ($i = 0; $i -lt 30; $i++) { Start-Sleep 1; try { $null = Invoke-RestMethod http://127.0.0.1:8899/api/repos/x/releases/latest; return $p } catch { } }
+            throw "fake release $version did not start"
+          }
+          $fake = Start-Fake '9.9.8' '--tamper'
 
           # restart the installed server the way autostart does, pointed at the stand-in
           $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').ClaudeIoMeter
@@ -312,11 +318,29 @@ jobs:
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
           Start-Sleep 1
           $env:IOMETER_UPDATE_API = 'http://127.0.0.1:8899/api'
-          $env:IOMETER_UPDATE_DOWNLOAD = 'http://127.0.0.1:8899/codeload'
+          $env:IOMETER_GH = 'none'
           Start-Process -FilePath $pyw -ArgumentList $rest -WorkingDirectory $root
           $up = $false
           for ($i = 0; $i -lt 30 -and -not $up; $i++) { Start-Sleep 1; try { $up = (Invoke-RestMethod http://127.0.0.1:8787/healthz -TimeoutSec 2).ok } catch { } }
           if (-not $up) { throw 'server did not start' }
+          $want = (Get-Content .\app\VERSION -Raw).Trim()
+
+          # 1. a package that doesn't match its listed SHA-256 is refused before anything runs
+          $appBefore = (Get-ChildItem -Recurse (Join-Path $root 'app') -File | Get-FileHash | ForEach-Object Hash) -join ','
+          $c = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates/check -Method Post -ContentType 'application/json' -Body '{}' -Headers $AuthHeaders
+          if (-not $c.available) { throw "v9.9.8 was not offered: $($c | ConvertTo-Json -Compress -Depth 4)" }
+          $null = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates/apply -Method Post -ContentType 'application/json' -Body '{}' -Headers $AuthHeaders
+          $u = $null
+          for ($i = 0; $i -lt 30; $i++) { Start-Sleep 1; $u = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates -Headers $AuthHeaders; if ($u.last_result -and -not $u.busy) { break } }
+          if ($u.last_result.ok -or $u.last_result.error -notlike '*SHA-256*') { throw "tampered package was not refused: $($u.last_result | ConvertTo-Json -Compress)" }
+          $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
+          if ($h.version -ne $want) { throw "version changed to $($h.version) after a refused update" }
+          $appAfter = (Get-ChildItem -Recurse (Join-Path $root 'app') -File | Get-FileHash | ForEach-Object Hash) -join ','
+          if ($appAfter -ne $appBefore) { throw 'app files changed after a refused update' }
+          if (Get-ChildItem $data -Directory -Filter 'iometer-update-*') { throw 'a refused package was unpacked' }
+          "refused: $($u.last_result.error)"
+          Stop-Process -Id $fake.Id -Force; Start-Sleep 1
+          $fake = Start-Fake '9.9.9' $null
 
           $c = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates/check -Method Post -ContentType 'application/json' -Body '{}' -Headers $AuthHeaders
           if (-not $c.available) { throw "v9.9.9 was not offered: $($c | ConvertTo-Json -Compress -Depth 4)" }
@@ -344,12 +368,47 @@ jobs:
           }
           $u = Invoke-RestMethod http://127.0.0.1:8787/api/admin/updates -Headers $AuthHeaders
           if (-not $u.last_result.ok) { throw "update state says it failed: $($u.last_result | ConvertTo-Json -Compress)" }
+          if ($u.evidence.tag -ne 'v9.9.9' -or $u.evidence.sha256.Length -ne 64) { throw "no evidence kept for 9.9.9: $($u.evidence | ConvertTo-Json -Compress)" }
+          "evidence: $($u.evidence | ConvertTo-Json -Compress)"
+          Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+
+          # 2. the install line verifies too: a tampered package changes nothing...
+          $fake = Start-Fake '9.9.10' '--tamper'
+          $appBefore = (Get-ChildItem -Recurse (Join-Path $root 'app') -File | Get-FileHash | ForEach-Object Hash) -join ','
+          $global:IoMeterInstallFailed = $false
+          & .\install\install.ps1 -Update
+          if (-not $global:IoMeterInstallFailed -or $global:IoMeterInstallError -notlike '*SHA-256*') { throw "the installer took a tampered package (error: $global:IoMeterInstallError)" }
+          "installer refused: $global:IoMeterInstallError"
+          $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
+          if ($h.version -ne '9.9.9') { throw "server is at $($h.version) after a refused install" }
+          $appAfter = (Get-ChildItem -Recurse (Join-Path $root 'app') -File | Get-FileHash | ForEach-Object Hash) -join ','
+          if ($appAfter -ne $appBefore) { throw 'app files changed after a refused install' }
+          Stop-Process -Id $fake.Id -Force; Start-Sleep 1
+          # ...nor does one built by another workflow...
+          $fake = Start-Fake '9.9.10' '--wrong-workflow'
+          $global:IoMeterInstallFailed = $false
+          & .\install\install.ps1 -Update
+          if (-not $global:IoMeterInstallFailed -or $global:IoMeterInstallError -notlike '*another workflow*') { throw "the installer took a package from another workflow (error: $global:IoMeterInstallError)" }
+          "installer refused: $global:IoMeterInstallError"
+          Stop-Process -Id $fake.Id -Force; Start-Sleep 1
+          # ...and a good one installs, with its evidence
+          $fake = Start-Fake '9.9.10' $null
+          $global:IoMeterInstallFailed = $false
+          & .\install\install.ps1 -Update
+          if ($global:IoMeterInstallFailed) { throw "verified install: $global:IoMeterInstallError" }
+          Start-Sleep 2
+          $h = Invoke-RestMethod http://127.0.0.1:8787/healthz
+          if ($h.version -ne '9.9.10') { throw "expected 9.9.10 from the install line, got $($h.version)" }
+          $ev = Get-Content (Join-Path $root 'app\RELEASE.json') -Raw | ConvertFrom-Json
+          if ($ev.tag -ne 'v9.9.10' -or $ev.by -ne 'installer') { throw "installer kept no evidence: $($ev | ConvertTo-Json -Compress)" }
+          'the install line verified and installed 9.9.10'
           Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue
 
-          # back to this build for the uninstall test
-          Remove-Item Env:IOMETER_UPDATE_API, Env:IOMETER_UPDATE_DOWNLOAD
+          # back to this build for the uninstall test (a local folder: no evidence)
+          Remove-Item Env:IOMETER_UPDATE_API, Env:IOMETER_GH
           & .\install\install.ps1 -SourceDir $PWD -Update
           if ($global:IoMeterInstallFailed) { throw "reinstall: $global:IoMeterInstallError" }
+          if (Test-Path (Join-Path $root 'app\RELEASE.json')) { throw 'evidence left behind for an unverified install' }
 
       - name: Uninstall (what Settings > Apps runs)
         shell: powershell

@@ -93,7 +93,10 @@ irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.p
 
 That downloads the installer from the
 [latest release](https://github.com/gubapi/claude-io-meter/releases/latest), and the
-installer installs that same release. Then start a new Claude Code session. The meter
+installer installs that same release, verified first: the release's `app.zip` must
+match the SHA-256 GitHub lists for it, and GitHub must hold a build attestation saying
+this project's release workflow built it. If either check fails, or no release can be
+found, nothing is installed. Then start a new Claude Code session. The meter
 shows up in the status line, and the dashboard is in the Start menu as
 **Claude IO Meter**. To add more accounts, use the dashboard's **Accounts** button
 ([see below](#multiple-accounts)).
@@ -121,6 +124,24 @@ upgrades, and your data and keys are kept.
 </details>
 
 <details>
+<summary><b>Check the installer before running it</b></summary>
+
+Piping into `iex` runs the script as it arrives, so there's no moment to check it. To
+check it first, download it, verify it with the [GitHub CLI](https://cli.github.com),
+then run it:
+
+```powershell
+irm https://github.com/gubapi/claude-io-meter/releases/latest/download/install.ps1 -OutFile install.ps1
+gh attestation verify install.ps1 -R gubapi/claude-io-meter --signer-workflow gubapi/claude-io-meter/.github/workflows/release.yml
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Verify strict
+```
+
+`-Verify strict` makes the installer, and later the updater, require the same signature
+check for `app.zip`, so they wait if `gh` isn't installed. Without `gh` you can still
+compare `Get-FileHash install.ps1` with the SHA-256 listed on the release page.
+</details>
+
+<details>
 <summary><b>Installer options</b></summary>
 
 `irm | iex` can't pass parameters, so every option also reads an environment variable:
@@ -140,13 +161,14 @@ Or invoke the script as a script block to use normal parameters:
 | `-Account` | `IOMETER_ACCOUNT` | none | name this Claude Code profile's account (gets its own key) |
 | `-ClaudeConfigDir` | `IOMETER_CLAUDE_DIR` | `$env:CLAUDE_CONFIG_DIR` or `~\.claude` | which Claude Code profile to wire |
 | `-Port` | `IOMETER_PORT` | `8787` | local port |
-| `-Ref` | `IOMETER_REF` | latest release | a specific tag or branch to install |
+| `-Ref` | `IOMETER_REF` | latest release | a release tag (`v0.7.0`, verified), or a branch for an unverified development install |
+| `-Verify` | `IOMETER_VERIFY` | `auto` | `auto`: SHA-256 and build attestation, plus the signature when `gh` is installed. `strict`: the signature check is required (needs `gh`). Also sets the updater's policy |
 | `-AutoUpdate` | `IOMETER_AUTO_UPDATE` | `weekly` | `release` (hourly check), `weekly` or `off` |
 | `-NoTelemetryConfig` | `IOMETER_NO_TELEMETRY=1` | off | no per-request token counts: the status line and the mod still report limits. On a profile that was already connected, it takes the meter's telemetry settings back out and restores what was there before |
 | `-SkipClaudeConfig` | `IOMETER_SKIP_CLAUDE=1` | off | don't touch Claude Code settings at all |
 | `-NoLauncher` | `IOMETER_NO_LAUNCHER=1` | off | don't create a `claude-<account>` command |
 | `-NoMod` | `IOMETER_NO_MOD=1` | off | don't turn on the [mod](#limits-from-the-desktop-app-and-vs-code) for the desktop app and VS Code |
-| `-SourceDir` | `IOMETER_SOURCE` | none | install from a local checkout |
+| `-SourceDir` | `IOMETER_SOURCE` | none | install from a local checkout (not verified) |
 | `-ServerUrl`, `-Token` | `IOMETER_SERVER`, `IOMETER_CONNECT_TOKEN` | none | connect mode: set up this computer against an existing server (the dashboard writes this command for you) |
 </details>
 
@@ -399,9 +421,25 @@ GitHub can't reach into your computer, so "as soon as published" means a cheap h
 check. It's one conditional request that GitHub doesn't count against its rate limit
 when nothing changed.
 
-Every update is downloaded and **tested before it replaces anything**. Its version must
-match its release tag, every file must compile, and the new server must start and open
-a database in a separate process. Only then is it installed:
+Every update is **verified before anything is unpacked**, then **tested before it
+replaces anything**:
+
+1. The release's `app.zip` must match the SHA-256 GitHub lists for it.
+2. GitHub must hold a build provenance attestation for those exact bytes, saying this
+   repository's release workflow built them from `main` or the release tag.
+3. With the [GitHub CLI](https://cli.github.com) installed, `gh attestation verify`
+   also checks the attestation's signature. **Updates → Verification → Strict**
+   (`"updates": {"verify": "strict"}` in `config.json`) requires it, so updates wait
+   until `gh` is there.
+4. Its version must match its release tag, every file must compile, and the new server
+   must start and open a database in a separate process.
+
+If a check fails, nothing changes and the dashboard says why. What was checked is kept
+next to the version as `app\RELEASE.json` (**Updates → Verified** shows it), and the
+previous version keeps its own. Without `gh`, step 2 trusts GitHub's API over HTTPS,
+like the download itself; it catches a swapped or corrupted file and a package nobody
+built through the release workflow, and **Strict** covers the rest. Only then is it
+installed:
 
 - **Windows:** the new installer runs in update mode. It keeps your data, keys and
   Claude Code settings, refreshes the bundled Python if needed, and restarts the server.
@@ -413,9 +451,16 @@ a database in a separate process. Only then is it installed:
   when there's a new release, and you update with `git pull` or a new image.
 
 **Rolling back.** After an update, the version you had before stays in `app.previous`,
-and **Updates → Roll back to …** puts it back and restarts. Automatic updates then skip
+with its verification record, and **Updates → Roll back to …** puts it back and
+restarts. The temporary files of an update are removed only once the new version has
+started and read the database. Automatic updates then skip
 the version you rolled back from until a newer one comes out. **Update now** still
 installs it if you ask.
+
+**Updating from v0.6.1 or earlier:** releases from before verified packages have no
+`app.zip`, and the update that brings verification is still downloaded by the old
+updater (a plain tag archive over HTTPS). Every update after that is verified. To
+verify that first one too, run the install line instead of **Update now**.
 
 **Windows installs of v0.4.0 or v0.5.0** can't update themselves: their updater
 started the installer in a way Windows PowerShell can quit on, so **Update now** stays
@@ -520,6 +565,8 @@ doesn't read those. Their usage still counts toward the limits Claude Code repor
 | `IOMETER_RETENTION_DAYS` | `90` | older rows are pruned hourly. **Settings → Data** overrides it |
 | `IOMETER_LOG` / `--log` | none | append output to a file, rotated at 5 MB |
 | `IOMETER_CLAUDE` | the `claude` on PATH | which `claude` command setup uses to install the mod, or `none` to never run one |
+| `IOMETER_GH` | the `gh` on PATH | which GitHub CLI checks release signatures, or `none` to never use one |
+| `IOMETER_UPDATE_API` | `https://api.github.com` | where releases and attestations are looked up (tests point it at `tools/fake_release.py`; plain HTTP only to this computer) |
 | `-v` | off | log every request |
 
 The status line script reads `--account`, `--url`, `--config <json>`, or the
@@ -659,8 +706,11 @@ The [Release workflow](.github/workflows/release.yml) then:
 1. checks that the tag matches `app/VERSION` and that the changelog has an entry for it
 2. runs the tests on Linux, Windows and macOS, plus a real install → upgrade →
    uninstall on Windows
-3. publishes the GitHub release, with your changelog section as the notes and
-   `install.ps1` attached (that's what the one-line install downloads)
+3. builds `app.zip` and `install.ps1` from that same commit with
+   [tools/package.py](tools/package.py) (reproducible: rebuilding from the tag gives the
+   same bytes), attests both (signed build provenance through GitHub's OIDC identity),
+   and publishes the GitHub release with your changelog section as the notes and
+   `app.zip`, `install.ps1` and `SHA256SUMS` attached
 
 If any step fails, nothing is published, so no install sees it. Use one of these two
 ways rather than GitHub's *Draft a new release* button, because the workflow creates

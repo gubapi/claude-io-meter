@@ -5,7 +5,11 @@ name: Release
 #   * GitHub: Actions -> Release -> Run workflow (on main)
 #   * terminal: git tag v0.4.1 && git push origin v0.4.1
 # Either way the checks and tests run first; nothing is published if they fail.
+# The release carries app.zip and install.ps1, built from the commit the tests
+# passed on (tools/package.py, reproducible) and attested: signed build provenance
+# that the installer and the updater check before unpacking or running anything.
 # Installed servers pick up the release on their next check (hourly or weekly).
+# Check a release by hand:  gh attestation verify app.zip -R gubapi/claude-io-meter
 
 on:
   push:
@@ -13,7 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   version:
@@ -54,6 +58,10 @@ jobs:
     name: Publish GitHub release
     needs: [version, ci]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # create the release
+      id-token: write       # sign the attestation (Sigstore, through GitHub's OIDC)
+      attestations: write   # store it with the repository
     env:
       TAG: ${{ needs.version.outputs.tag }}
     steps:
@@ -65,10 +73,22 @@ jobs:
             on' CHANGELOG.md > notes.md
           echo "----- notes -----"; cat notes.md
           test -s notes.md
+      - name: Build the package
+        run: |
+          python3 tools/package.py --out dist
+          unzip -p dist/app.zip "claude-io-meter-$TAG/app/VERSION" | grep -qx "${TAG#v}"
+          cat dist/SHA256SUMS
+      - name: Attest the package
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/app.zip
+            dist/install.ps1
+          create-storage-record: false
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # creates the tag at this commit when it doesn't exist yet (Run workflow)
           gh release create "$TAG" --title "$TAG" --notes-file notes.md \
-            --target "$GITHUB_SHA" install/install.ps1
+            --target "$GITHUB_SHA" dist/app.zip dist/install.ps1 dist/SHA256SUMS

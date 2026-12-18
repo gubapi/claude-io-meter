@@ -1489,7 +1489,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(202, up.rollback())
                     return
                 if path == "/api/admin/updates":
-                    up.set_mode(data.get("mode"))
+                    if "mode" not in data and "verify" not in data:
+                        raise updater.UpdateError("send mode and/or verify")
+                    up.set_mode(data.get("mode"), data.get("verify"))
                     self._json(200, up.status())
                 elif path == "/api/admin/updates/check":
                     self._json(200, up.check())
@@ -1888,7 +1890,8 @@ def main():
     srv.restart = restart
     if updater is not None:
         try:
-            srv.updater = updater.Updater(app_dir=HERE, data_dir=srv.data_dir, restart=restart)
+            srv.updater = updater.Updater(app_dir=HERE, data_dir=srv.data_dir, restart=restart,
+                                          self_check=lambda: srv.store.summary(1, 0))
             srv.updater.start()
         except Exception as e:
             sys.stderr.write(f"updates disabled: {e}\n")

@@ -1,6 +1,6 @@
 """
 Automatic updates from GitHub Releases, tested against a local fake of the
-GitHub API and codeload. Nothing here talks to the real GitHub.
+GitHub release API, downloads and attestations. Nothing here talks to the real GitHub.
 """
 import http.client
 import io
@@ -23,6 +23,9 @@ sys.path.insert(0, str(ROOT / "app"))
 
 import server  # noqa: E402
 import updater  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "tools"))
+import fake_release  # noqa: E402
 
 REPO = "o/r"
 
@@ -50,49 +53,31 @@ def build_zip(tag, version=None, server_py=None, extra=None):
 
 
 class FakeGitHub:
+    """GitHub's release API, downloads and attestations (tools/fake_release.py)."""
+
     def __init__(self):
-        self.release = None   # dict for /releases/latest, or None -> 404
-        self.zips = {}        # tag -> bytes
+        self.rel = None       # fake_release.Release, or None -> 404
         self.requests = []
-        outer = self
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def _send(self, code, body=b"", ctype="application/json", headers=None):
-                self.send_response(code)
-                self.send_header("Content-Type", ctype)
-                for k, v in (headers or {}).items():
-                    self.send_header(k, v)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                outer.requests.append(self.path)
-                p = self.path
-                if p == f"/api/repos/{REPO}/releases/latest":
-                    if not outer.release:
-                        return self._send(404, b'{"message":"Not Found"}')
-                    etag = f'"{outer.release["tag_name"]}"'
-                    if self.headers.get("If-None-Match") == etag:
-                        return self._send(304)
-                    return self._send(200, json.dumps(outer.release).encode(), headers={"ETag": etag})
-                prefix = f"/codeload/{REPO}/zip/refs/tags/"
-                if p.startswith(prefix) and p[len(prefix):] in outer.zips:
-                    return self._send(200, outer.zips[p[len(prefix):]], "application/zip")
-                self._send(404, b"{}")
-
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                       fake_release.handler(lambda: self.rel, record=self.requests))
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
-    def publish(self, tag, **zip_kw):
-        self.release = {"tag_name": tag, "name": f"Release {tag}", "body": f"Notes for {tag}",
-                        "published_at": "2026-12-12T20:00:00Z",
-                        "html_url": f"https://github.com/{REPO}/releases/tag/{tag}"}
-        self.zips[tag] = build_zip(tag, **zip_kw)
+    @property
+    def release(self):
+        return self.rel
+
+    @release.setter
+    def release(self, value):
+        assert value is None
+        self.rel = None
+
+    def publish(self, tag, tamper=False, attest=True, workflow=fake_release.WORKFLOW, ref=None,
+                via_url=False, no_package=False, **zip_kw):
+        assets = {} if no_package else {"app.zip": build_zip(tag, **zip_kw)}
+        assets["install.ps1"] = b"# installer"
+        self.rel = fake_release.Release(tag, assets, tamper=tamper, attest=attest, workflow=workflow,
+                                        ref=ref, via_url=via_url)
 
     def close(self):
         self.srv.shutdown()
@@ -119,7 +104,6 @@ class UpdaterTest(unittest.TestCase):
         self.restarts = 0
         self.gh.requests.clear()
         self.gh.release = None
-        self.gh.zips.clear()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -128,13 +112,157 @@ class UpdaterTest(unittest.TestCase):
         def restart():
             self.restarts += 1
         return updater.Updater(app_dir=self.root / "app", data_dir=self.data, restart=restart,
-                               log=lambda m: None, api=self.gh.base + "/api",
-                               download=self.gh.base + "/codeload", repo=REPO, kind=kind)
+                               log=lambda m: None, api=self.gh.base + "/api", repo=REPO, kind=kind,
+                               gh=None)
 
     def version(self):
         return (self.root / "app" / "VERSION").read_text(encoding="utf-8").strip()
 
     # ------------------------------------------------------------------
+    # ---- H1: verified packages ----------------------------------------------
+    def assert_refused(self, u, words):
+        before = sorted(p.name for p in (self.root / "app").iterdir())
+        with self.assertRaises(updater.UpdateError) as cm:
+            u.apply()
+        self.assertIn(words, str(cm.exception))
+        self.assertEqual(self.version(), "0.4.0")
+        self.assertEqual(self.restarts, 0)
+        self.assertEqual(sorted(p.name for p in (self.root / "app").iterdir()), before)
+        self.assertFalse((self.root / "app.previous").exists())
+        self.assertEqual(list(self.data.glob("iometer-update-*")), [])  # nothing was unpacked
+        self.assertFalse(u.status()["last_result"]["ok"])
+        return str(cm.exception)
+
+    def test_tampered_package_is_refused_before_unpacking(self):
+        self.gh.publish("v0.5.0", tamper=True)
+        u = self.make()
+        u.check()
+        self.assert_refused(u, "doesn't match the SHA-256")
+        self.assertFalse(any("/attestations/" in r for r in self.gh.requests))
+
+    def test_package_without_attestation_is_refused(self):
+        self.gh.publish("v0.5.0", attest=False)
+        u = self.make()
+        u.check()
+        self.assert_refused(u, "no build attestation")
+
+    def test_package_built_elsewhere_is_refused(self):
+        for kw, words in (({"workflow": ".github/workflows/other.yml"}, "another workflow"),
+                          ({"ref": "refs/heads/feature"}, "refs/heads/feature")):
+            with self.subTest(**kw):
+                self.gh.publish("v0.5.0", **kw)
+                u = self.make()
+                u.check()
+                self.assert_refused(u, words)
+
+    def test_package_built_from_the_tag_is_accepted(self):
+        self.gh.publish("v0.5.0", ref="refs/tags/v0.5.0")
+        u = self.make()
+        u.check()
+        u.apply()
+        self.assertEqual(self.version(), "0.5.0")
+        self.assertEqual(u.status()["evidence"]["ref"], "refs/tags/v0.5.0")
+
+    def test_release_without_a_package_is_not_installed_from_source(self):
+        self.gh.publish("v0.5.0", no_package=True)
+        u = self.make()
+        u.check()
+        self.assert_refused(u, "has no app.zip")
+        self.assertFalse(any("codeload" in r or "/zip/" in r for r in self.gh.requests))
+
+    def test_compressed_bundle_from_bundle_url(self):
+        self.gh.publish("v0.5.0", via_url=True)
+        u = self.make()
+        u.check()
+        u.apply()
+        self.assertEqual(self.version(), "0.5.0")
+        self.assertTrue(any(r.endswith(".json.sn") for r in self.gh.requests))
+
+    def test_evidence_stays_with_each_version(self):
+        self.gh.publish("v0.5.0")
+        u = self.make()
+        u.check()
+        u.apply()
+        ev = u.status()["evidence"]
+        self.assertEqual((ev["tag"], ev["asset"], ev["ref"], ev["policy"]),
+                         ("v0.5.0", "app.zip", "refs/heads/main", "auto"))
+        self.assertEqual(len(ev["sha256"]), 64)
+        self.assertIn("not checked", ev["signature"])
+        self.assertIsNone(u.status()["previous_evidence"])  # 0.4.0 came without one
+        self.gh.publish("v0.5.1")
+        u.check()
+        u.apply()
+        st = u.status()
+        self.assertEqual(st["evidence"]["tag"], "v0.5.1")
+        self.assertEqual(st["previous_evidence"]["tag"], "v0.5.0")
+        u.rollback()
+        self.assertEqual(u.status()["evidence"]["tag"], "v0.5.0")
+
+    def test_strict_policy_waits_without_gh(self):
+        self.gh.publish("v0.5.0")
+        u = self.make()
+        u.set_mode(verify_policy="strict")
+        u.check()
+        msg = self.assert_refused(u, "needs the GitHub CLI")
+        self.assertIn("gh attestation verify app.zip -R o/r", msg)
+
+    def fake_gh(self, code):
+        d = Path(self.tmp.name)
+        if os.name == "nt":
+            f = d / "gh.cmd"
+            f.write_text(f"@echo checked by fake gh 1>&2\r\n@exit /b {code}\r\n")
+        else:
+            f = d / "gh"
+            f.write_text(f"#!/bin/sh\necho 'checked by fake gh' >&2\nexit {code}\n")
+            f.chmod(0o755)
+        return str(f)
+
+    def test_gh_has_the_last_word(self):
+        self.gh.publish("v0.5.0")
+        u = self.make()
+        u._gh = self.fake_gh(1)
+        u.check()
+        self.assert_refused(u, "gh attestation verify rejected")
+        u._gh = self.fake_gh(0)
+        u.set_mode(verify_policy="strict")
+        u.apply("v0.5.0")
+        self.assertEqual(self.version(), "0.5.0")
+        self.assertEqual(u.status()["evidence"]["signature"], "signature checked by gh")
+
+    def test_unreachable_github_keeps_the_current_version(self):
+        self.gh.publish("v0.5.0")
+        u = self.make()
+        u.check()
+        u.api = "http://127.0.0.1:9/api"  # nothing listens there
+        self.assert_refused(u, "couldn't reach GitHub")
+
+    def test_plain_http_download_is_refused_off_this_computer(self):
+        import verify
+        self.assertFalse(verify.safe_url("http://example.com/app.zip"))
+        self.assertTrue(verify.safe_url("https://github.com/o/r/releases/download/v1/app.zip"))
+        self.assertTrue(verify.safe_url("http://127.0.0.1:8899/download/v1/app.zip"))
+
+    def test_update_that_cannot_read_its_data_is_reported(self):
+        u = self.make()
+        u._save(pending={"tag": "v0.4.0", "version": "0.4.0", "at": time.time()})
+        stage = self.data / "iometer-update-x"
+        stage.mkdir(parents=True)
+
+        def broken():
+            raise RuntimeError("database disk image is malformed")
+        u2 = updater.Updater(app_dir=self.root / "app", data_dir=self.data, log=lambda m: None,
+                             api=self.gh.base + "/api", repo=REPO, kind="files", self_check=broken, gh=None)
+        st = u2.status()
+        self.assertFalse(st["last_result"]["ok"])
+        self.assertIn("Roll back", st["last_result"]["error"])
+        self.assertTrue(stage.exists())  # kept until the update is confirmed
+        u2._save(pending={"tag": "v0.4.0", "version": "0.4.0", "at": time.time()})
+        u3 = updater.Updater(app_dir=self.root / "app", data_dir=self.data, log=lambda m: None,
+                             api=self.gh.base + "/api", repo=REPO, kind="files",
+                             self_check=lambda: None, gh=None)
+        self.assertTrue(u3.status()["last_result"]["ok"])
+        self.assertFalse(stage.exists())  # confirmed: temporary files go
+
     def test_versions(self):
         self.assertTrue(updater.is_newer("v0.4.1", "0.4.0"))
         self.assertTrue(updater.is_newer("v0.10.0", "0.9.9"))
@@ -188,7 +316,7 @@ class UpdaterTest(unittest.TestCase):
         u._save(last_check=0)   # the next scheduled run leaves the same release alone
         n = len(self.gh.requests)
         u.tick()
-        self.assertFalse(any("/codeload/" in r for r in self.gh.requests[n:]))
+        self.assertFalse(any("/download/" in r for r in self.gh.requests[n:]))
 
     def test_rollback(self):
         u = self.make()
@@ -211,7 +339,7 @@ class UpdaterTest(unittest.TestCase):
         u._save(last_check=0)                             # the schedule leaves v0.5.0 alone
         n = len(self.gh.requests)
         u.tick()
-        self.assertFalse(any("/codeload/" in r for r in self.gh.requests[n:]))
+        self.assertFalse(any("/download/" in r for r in self.gh.requests[n:]))
         self.assertEqual(self.version(), "0.4.0")
         self.gh.publish("v0.5.1")                         # a newer release is installed again
         u._save(last_check=0)

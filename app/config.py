@@ -120,10 +120,16 @@ def validate(patch: dict) -> dict:
             if "quiet_days" in h else {}
     if "updates" in patch:
         u = patch["updates"] or {}
+        o = {}
         if "mode" in u:
             if u["mode"] not in ("off", "weekly", "release"):
                 raise ConfigError("updates.mode must be off, weekly or release")
-            out["updates"] = {"mode": u["mode"]}
+            o["mode"] = u["mode"]
+        if "verify" in u:
+            if u["verify"] not in ("auto", "strict"):
+                raise ConfigError("updates.verify must be auto or strict")
+            o["verify"] = u["verify"]
+        out["updates"] = o
     return out
 
 
